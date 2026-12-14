@@ -597,3 +597,45 @@ async def test_fetch_redirect_hop_blocked_by_ssrf(
         await fetch_glossary_url("https://example.com/redirect-to-private")
     assert exc_info.value.status_code == 403
     assert exc_info.value.error == "ssrf_blocked"
+
+
+async def test_fetch_streaming_aborts_before_draining_oversized_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunked/unknown-length responses exceeding max_bytes abort mid-stream."""
+    from collections.abc import AsyncIterator
+
+    async def fake_ssrf(target_url: str | None) -> SSRFCheckResult:
+        return SSRFCheckResult(allowed=True, resolved_ip="93.184.216.34")
+
+    monkeypatch.setattr(
+        "omniscribe.plugins.glossary.http_fetch.is_ssrf_target", fake_ssrf
+    )
+
+    chunks_yielded = 0
+
+    class _CountingStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"a" * 30
+
+    class _StreamingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                stream=_CountingStream(),
+                request=request,
+            )
+
+    with pytest.raises(GlossaryError) as exc_info:
+        await fetch_glossary_url(
+            "https://example.com/huge.csv",
+            max_bytes=100,
+            transport=_StreamingTransport(),
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.error == "bad_request"
+    assert "URL body exceeds 100 bytes" in exc_info.value.detail
+    assert chunks_yielded == 4  # 4 * 30 = 120 > 100; stopped far short of 100 chunks!

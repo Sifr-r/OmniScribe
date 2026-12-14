@@ -266,14 +266,12 @@ def test_pipeline_rejects_construction_without_pdf_handler():
         OCRPipeline(grounded_backend=_StubGroundedBackend([], [(100, 100)]))
 
 
-def test_pipeline_rejects_hybrid_run_without_aligner_or_ocr(
+def test_pipeline_rejects_construction_without_grounded_backend(
     example_pdfs: dict[str, Path], tmp_path: Path
 ):
-    """Hybrid path needs both `aligner` and `ocr_processor`. If a user forgets
-    to pass either (and doesn't supply a grounded backend), `OCRPipeline`
-    initialization should raise an explicit ValueError."""
-    with pytest.raises(ValueError, match="Hybrid pipeline requires"):
-        OCRPipeline(pdf_handler=PDFHandler())  # no aligner, no ocr
+    """OCRPipeline is grounded-only and rejects missing grounded_backend."""
+    with pytest.raises(ValueError, match="grounded_backend is required"):
+        OCRPipeline(pdf_handler=PDFHandler(), grounded_backend=None)
 
 
 async def test_grounded_path_forwards_progress_callback(
@@ -371,6 +369,9 @@ class TestPromptedGroundedResilience:
                 | None = None,
                 *,
                 pages: str | None = None,
+                cancel_check=None,
+                preprocessing_options=None,
+                on_page_complete=None,
             ) -> GroundedResponse:
                 # Copy the live method but seed page_imgs directly.
                 self_ = self

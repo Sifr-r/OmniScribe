@@ -1,43 +1,47 @@
 #!/usr/bin/env python3
 """
-Confidence evaluation: run each pipeline path against the example PDFs and
-score the *canonical export* against the ground-truth fixtures.
+Confidence evaluation: run one or more grounded VLM OCR models against the
+example PDFs and score the *canonical export* against the ground-truth fixtures.
 
 What is scored
 --------------
-Each ``(path, fixture)`` combination is run through the product pipeline
-(``plugins.ocr.pipeline_bridge.build_pipeline`` -> ``run_pipeline``), which
-means the document processors, the quality-repair loop and the PDF writer all
-run exactly as they do for a user upload. The scored artifact is the Markdown
-the export surface produces from the resulting rich ``DocumentResult``:
+Each ``(model, fixture)`` combination is run through the product grounded
+pipeline (``plugins.ocr.pipeline_bridge.build_pipeline`` -> ``run_pipeline``),
+which means the profile-specific parser, adaptive recovery harness, document
+processors, quality-repair loop, and PDF writer all run as they do for a user
+upload. The scored artifact is the Markdown the export surface produces from
+the resulting rich ``DocumentResult``:
 ``plugins.documents.service.build_document_export(export_format="markdown")``
--> ``core.writers.markdown.render_markdown``. It is *not*
-``blocks_to_markdown`` -- that helper only sorts and joins bbox/text pairs, so
-scoring it measured the harness's own ordering instead of the product's
-output.
+-> ``core.writers.markdown.render_markdown``.
 
 Markdown scoring reports CER, WER, BLEU, chrF, heading F1 and table similarity
 for that export, plus IoU-based block recall over the same document result.
 
+Offline replay & regression gates
+---------------------------------
+- ``--record-responses <dir>`` records raw per-page VLM outputs alongside the
+  evaluation run so future runs can replay them deterministically without a GPU.
+- ``--replay <dir>`` replays recorded raw per-page VLM responses through the
+  real parser, ``GroundedEngine``, document processors, Markdown export, and
+  scoring stack with zero network calls.
+- ``--baseline <report.json>`` plus ``--max-cer-regression``,
+  ``--max-wer-regression``, ``--min-recall``, ``--min-chrf``, ``--max-cer``
+  enforce CI regression gates and exit with status ``2`` on violation.
+
 Exit status
 -----------
-An evaluation is complete when every requested ``(path, fixture)``
-combination produced a scored export. Anything less -- a crashed path, an
-unreachable endpoint, a pipeline that recorded no rich document -- exits
-non-zero. ``--allow-partial`` downgrades that to exit 0 while keeping every
-gap in the JSON report; it must be asked for explicitly.
+- ``0``: every requested ``(model, fixture)`` combination produced a scored
+  export and passed all configured regression gates.
+- ``1``: incomplete evaluation (a run raised, dropped pages, or produced no
+  text). ``--allow-partial`` downgrades incomplete status to exit ``0`` while
+  keeping every gap in the JSON report.
+- ``2``: evaluation completed, but one or more regression gates failed.
 
 Usage:
-    uv run scripts/confidence_eval.py                            # both paths
-    uv run scripts/confidence_eval.py --path grounded            # just grounded
-    uv run scripts/confidence_eval.py --path hybrid              # just hybrid
-    uv run scripts/confidence_eval.py --model allenai/olmocr-2-7b
-    uv run scripts/confidence_eval.py --allow-partial            # exit 0 on gaps
-
-Assumes LM Studio / Ollama is serving the target model at --api-base.
-Writes a machine-readable report (records, failures, provenance) and the raw
-per-run outputs (scored Markdown, rich document JSON, output PDF) under
---out-dir; the path is printed and recorded in the report.
+    uv run scripts/confidence_eval.py
+    uv run scripts/confidence_eval.py --models datalab-to/chandra-ocr-2,deepseek-ai/DeepSeek-OCR-2
+    uv run scripts/confidence_eval.py --replay tests/fixtures/eval_replay --fixtures digital.pdf
+    uv run scripts/confidence_eval.py --baseline baseline.json --max-cer-regression 0.02
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -67,6 +72,7 @@ from rich.table import Table
 from omniscribe.confidence_eval import (
     EXIT_INCOMPLETE,
     EXIT_OK,
+    EXIT_REGRESSION,
     HARNESS_VERSION,
     REPORT_SCHEMA,
     EvaluationFailure,
@@ -74,6 +80,8 @@ from omniscribe.confidence_eval import (
     GTBlock,
     MarkdownScoreReport,
     PathResult,
+    RegressionSummary,
+    RegressionThresholds,
     blocks_from_document_result,
     blocks_to_markdown,
     compute_bleu,
@@ -84,13 +92,20 @@ from omniscribe.confidence_eval import (
     compute_report,
     compute_table_similarity,
     compute_wer,
+    evaluate_regressions,
     extract_markdown_headings,
     extract_markdown_tables,
     load_ground_truth,
     score_markdown_pair,
 )
-from omniscribe.config import RuntimeSettings
+from omniscribe.config import DEFAULT_GROUNDED_MODEL, RuntimeSettings
 from omniscribe.core.document import DocumentResult
+from omniscribe.core.grounded.profiles import (
+    GROUNDED_MODEL_PROFILES,
+    GROUNDED_PROMPT_VERSION,
+    resolve_grounded_profile,
+)
+from omniscribe.core.grounded.prompted import PromptedGroundedOCR
 from omniscribe.plugins.documents.service import build_document_export
 from omniscribe.plugins.ocr.pipeline_bridge import build_pipeline, run_pipeline
 from omniscribe.plugins.ocr.schemas import OCRRequest
@@ -106,20 +121,15 @@ JOBS: list[tuple[str, str]] = [
     ("digital.pdf", "ground_truth_digital.json"),
     ("hybrid.pdf", "ground_truth_hybrid.json"),
     ("handwritten.pdf", "ground_truth_handwritten.json"),
-    # Dense and notes fixtures were bootstrapped from the hybrid pipeline's
-    # own output_*.pdf via scripts/build_fixture.py --from-pdf — too dense to
-    # hand-build, and the grounded VLM hits "context size exceeded" on
-    # them so the default --from-vlm mode couldn't be used either. Useful for
-    # *regression* testing: if a future change degrades the hybrid output
-    # against this baseline, recall drops will flag it. Less useful for
-    # absolute hybrid-vs-grounded comparison since the bar is set by the
-    # hybrid path itself.
+    # Dense and notes fixtures were bootstrapped from earlier pipeline output
+    # via scripts/build_fixture.py --from-pdf. Useful for regression tracking
+    # across harness/model changes.
     ("dense.pdf", "ground_truth_dense.json"),
     ("notes.pdf", "ground_truth_notes.json"),
 ]
 
-#: Every pipeline the harness can evaluate, in report order.
-PATHS: tuple[str, ...] = ("grounded", "hybrid")
+#: Supported pipeline mode (grounded-only).
+PATHS: tuple[str, ...] = ("grounded",)
 
 #: Every registered document processor. Requesting all of them is what makes
 #: a canonical export structurally meaningful (reading order, structure,
@@ -206,10 +216,99 @@ DATASET_DOWNLOAD_STATUS: dict[str, Any] = {
 class HarnessError(RuntimeError):
     """A run could not produce a scorable canonical export.
 
-    Raised instead of returning a degraded artifact: a path that cannot
+    Raised instead of returning a degraded artifact: a model that cannot
     produce the export the product serves is a failed evaluation, not a
     partial one.
     """
+
+
+def model_slug(model_id: str) -> str:
+    """Convert a model ID into a safe, deterministic filesystem directory name."""
+    cleaned = model_id.strip().replace("/", "__").replace("\\", "__")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("._-")
+    return cleaned or "model"
+
+
+# ---------------------------------------------------------------------------
+# offline recording & replay helpers
+# ---------------------------------------------------------------------------
+
+
+def replay_fixture_path(root: Path, model_id: str, pdf_name: str) -> Path:
+    """Location of recorded raw per-page VLM responses for ``(model_id, pdf_name)``."""
+    return root / model_slug(model_id) / Path(pdf_name).stem / "pages.json"
+
+
+def load_replay_pages(replay_dir: Path, model_id: str, pdf_name: str) -> dict[int, str]:
+    """Load recorded raw VLM page responses keyed by 0-based page index."""
+    path = replay_fixture_path(replay_dir, model_id, pdf_name)
+    if not path.exists():
+        raise HarnessError(
+            f"missing replay fixture for model={model_id!r}, document={pdf_name!r}: {path}"
+        )
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    raw_pages = payload.get("pages")
+    if not isinstance(raw_pages, list) or not raw_pages:
+        raise HarnessError(f"replay fixture has no recorded pages: {path}")
+    pages: dict[int, str] = {}
+    for entry in raw_pages:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("page_index")
+        raw_text = entry.get("raw_text")
+        if isinstance(idx, int) and isinstance(raw_text, str):
+            pages[idx] = raw_text
+    if not pages:
+        raise HarnessError(f"replay fixture contained no valid page entries: {path}")
+    return pages
+
+
+def save_recorded_pages(
+    record_dir: Path,
+    *,
+    model_id: str,
+    profile_name: str,
+    pdf_name: str,
+    pages: list[dict[str, Any]],
+) -> Path:
+    """Write recorded raw per-page VLM outputs for future ``--replay`` runs."""
+    target = replay_fixture_path(record_dir, model_id, pdf_name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(pages, key=lambda item: int(item["page_index"]))
+    payload = {
+        "schema": "omniscribe.eval_replay.v1",
+        "model": model_id,
+        "profile": profile_name,
+        "document": pdf_name,
+        "recorded_at": datetime.now(UTC).isoformat(),
+        "pages": ordered,
+    }
+    target.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return target
+
+
+def _attach_replay_backend(backend: Any, replay_pages: Mapping[int, str]) -> None:
+    """Configure a real ``PromptedGroundedOCR`` instance to serve recorded page texts."""
+
+    async def _noop_ensure_loaded() -> None:
+        return None
+
+    async def _noop_crop(
+        pdf_path: str,
+        page_idx: int,
+        bbox: tuple[float, float, float, float],
+        *,
+        previous_text: str | None = None,
+        attempt: int = 1,
+    ) -> str:
+        _ = (pdf_path, page_idx, bbox, attempt)
+        return previous_text or ""
+
+    backend.replay_responses = dict(replay_pages)
+    backend.ensure_model_loaded = _noop_ensure_loaded
+    backend.ocr_crop = _noop_crop
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +325,6 @@ def canonical_markdown_export(
     (:func:`omniscribe.plugins.documents.service.build_document_export`) with
     the rich document attached, so the scored text carries what the user
     downloads: GFM tables, heading levels, list nesting, page-break markers.
-    A bbox-ordered text join is a different artifact and is not scored.
     """
     page_text = {
         page: [text for _bbox, text in blocks]
@@ -247,34 +345,56 @@ def canonical_markdown_export(
 
 def build_request(
     *,
-    path: str,
     model: str,
-    api_base: str,
+    api_base: str | None,
     max_image_dim: int,
     processors: Sequence[str],
     dpi: int,
     concurrency: int,
+    profile: str | None = None,
+    quality_loop_enabled: bool | None = None,
 ) -> OCRRequest:
-    """Build the product request that drives one pipeline path."""
-    return OCRRequest.model_validate(
-        {
-            "pipeline_mode": path,
-            "model": model,
-            "api_base": api_base,
-            "max_image_dim": max_image_dim,
-            "document_processors": list(processors),
-            "dpi": dpi,
-            "concurrency": concurrency,
-        }
-    )
+    """Build the grounded product request that drives one evaluation run."""
+    payload: dict[str, Any] = {
+        "pipeline_mode": "grounded",
+        "model": model,
+        "api_base": api_base,
+        "max_image_dim": max_image_dim,
+        "document_processors": list(processors),
+        "dpi": dpi,
+        "concurrency": concurrency,
+    }
+    if profile and profile != "auto":
+        payload["grounded_profile"] = profile
+    if quality_loop_enabled is not None:
+        payload["quality_loop_enabled"] = quality_loop_enabled
+    return OCRRequest.model_validate(payload)
 
 
 def model_for(args: argparse.Namespace, path: str) -> str:
-    """Return the model configured for one pipeline path."""
-    model = args.hybrid_model if path == "hybrid" else args.grounded_model
+    """Return the validated model ID for one evaluation slot."""
+    model = getattr(args, "grounded_model", None) if path == "grounded" else path
     if not isinstance(model, str) or not model.strip():
         raise HarnessError(f"{path} model must be a non-empty string")
-    return model
+    return model.strip()
+
+
+def resolve_models(args: argparse.Namespace) -> tuple[str, ...]:
+    """Expand ``--models`` (or fallback ``--grounded-model``) into model IDs."""
+    raw_models = getattr(args, "models", None)
+    if raw_models:
+        items = [m.strip() for m in str(raw_models).split(",") if m.strip()]
+        if not items:
+            raise HarnessError("--models must contain at least one model ID")
+        # Deduplicate while preserving order.
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                ordered.append(item)
+        return tuple(ordered)
+    return (model_for(args, "grounded"),)
 
 
 async def run_path_document(
@@ -283,21 +403,41 @@ async def run_path_document(
     output_pdf: Path,
     request: OCRRequest,
     settings: RuntimeSettings,
+    replay_dir: Path | None = None,
+    record_dir: Path | None = None,
 ) -> tuple[DocumentResult, float]:
-    """Run one fixture through the product pipeline; return its rich result.
-
-    Returns ``(document, latency_seconds)``. Raises
-    :class:`HarnessError` when the run cannot be scored honestly:
-
-    * the pipeline recorded no ``DocumentResult`` -- there is no canonical
-      export at all;
-    * the pipeline dropped pages (``last_failed_pages``). An engine that
-      logs a warning and emits an empty page produces an export that *looks*
-      complete to a scorer, so a run with lost pages would otherwise be
-      reported as a very low score instead of a failed evaluation;
-    * the document carries no recognized text.
-    """
+    """Run one fixture through the product grounded pipeline; return its rich result."""
     pipeline = build_pipeline(settings, request)
+    backend = pipeline.grounded_backend
+    model_id = (request.model or settings.llm_model).strip()
+    profile_name = (
+        backend.profile.name
+        if backend is not None and hasattr(backend, "profile")
+        else resolve_grounded_profile(
+            model_id, explicit_profile=request.grounded_profile
+        ).name
+    )
+
+    recorded_pages: list[dict[str, Any]] = []
+    if replay_dir is not None:
+        if backend is None:
+            raise HarnessError("grounded backend missing in replay mode")
+        replay_pages = load_replay_pages(replay_dir, model_id, pdf.name)
+        _attach_replay_backend(backend, replay_pages)
+    elif record_dir is not None and isinstance(backend, PromptedGroundedOCR):
+
+        def _record(page_idx: int, raw_text: str, width: int, height: int) -> None:
+            recorded_pages.append(
+                {
+                    "page_index": page_idx,
+                    "raw_text": raw_text,
+                    "width": width,
+                    "height": height,
+                }
+            )
+
+        backend.response_recorder = _record
+
     started = time.perf_counter()
     await run_pipeline(
         pipeline,
@@ -307,6 +447,16 @@ async def run_path_document(
         output_path=str(output_pdf),
     )
     latency = time.perf_counter() - started
+
+    if record_dir is not None and recorded_pages:
+        save_recorded_pages(
+            record_dir,
+            model_id=model_id,
+            profile_name=profile_name,
+            pdf_name=pdf.name,
+            pages=recorded_pages,
+        )
+
     document = pipeline.last_document_result
     if document is None:
         raise HarnessError(
@@ -327,20 +477,12 @@ async def run_path_document(
 
 
 # ---------------------------------------------------------------------------
-# one (path, fixture) combination
+# one (model, fixture) combination
 # ---------------------------------------------------------------------------
 
 
 def load_ground_truth_markdown(fixture: Path, gt: list[GTBlock]) -> tuple[str, str]:
-    """Return ``(markdown, source)`` for the ground truth of one fixture.
-
-    ``source`` is ``"fixture"`` when a hand-checked ``.md`` fixture exists and
-    ``"ground_truth_blocks"`` when the Markdown had to be synthesized from
-    the flat layout fixture. A synthesized reference has no structure of its
-    own, so heading/table scores against it are not comparable with a
-    hand-checked one -- the source is recorded on every result for that
-    reason.
-    """
+    """Return ``(markdown, source)`` for the ground truth of one fixture."""
     md_fixture = fixture.with_suffix(".md")
     if md_fixture.exists():
         return md_fixture.read_text(encoding="utf-8"), "fixture"
@@ -356,7 +498,7 @@ async def evaluate_combination(
     settings: RuntimeSettings,
     out_dir: Path,
 ) -> PathResult:
-    """Run, export, and score one ``(path, fixture)`` combination.
+    """Run, export, and score one ``(model, fixture)`` combination.
 
     Never raises for a run failure: an exception becomes a failure record so
     the caller can keep evaluating the remaining combinations and the report
@@ -364,30 +506,48 @@ async def evaluate_combination(
     """
     pdf = EXAMPLES / pdf_name
     fixture = FIXTURES / fixture_name
-    run_dir = out_dir / path / Path(pdf_name).stem
+    model_id = model_for(args, path)
+    raw_profile = getattr(args, "profile", None)
+    explicit_profile = None if raw_profile in (None, "", "auto") else str(raw_profile)
+    profile_obj = resolve_grounded_profile(model_id, explicit_profile=explicit_profile)
+    run_dir = out_dir / model_slug(path) / Path(pdf_name).stem
+
+    replay_dir = Path(args.replay) if getattr(args, "replay", None) else None
+    record_dir = (
+        Path(args.record_responses) if getattr(args, "record_responses", None) else None
+    )
+
     request = build_request(
-        path=path,
-        model=model_for(args, path),
-        api_base=args.api_base,
+        model=model_id,
+        api_base=None if replay_dir is not None else args.api_base,
         max_image_dim=args.max_image_dim,
         processors=args.processors,
         dpi=args.dpi,
         concurrency=args.concurrency,
+        profile=explicit_profile,
+        quality_loop_enabled=False if replay_dir is not None else None,
     )
 
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
-        document, latency = await run_path_document(
-            pdf=pdf,
-            output_pdf=run_dir / "output.pdf",
-            request=request,
-            settings=settings,
-        )
-    except Exception as exc:  # a failed path is a record, not a crash
+        run_kwargs: dict[str, Any] = {
+            "pdf": pdf,
+            "output_pdf": run_dir / "output.pdf",
+            "request": request,
+            "settings": settings,
+        }
+        if replay_dir is not None:
+            run_kwargs["replay_dir"] = replay_dir
+        if record_dir is not None:
+            run_kwargs["record_dir"] = record_dir
+        document, latency = await run_path_document(**run_kwargs)
+    except Exception as exc:  # a failed run is a record, not a crash
         return PathResult.from_failure(
             EvaluationFailure.from_exception(
                 path=path, fixture=fixture_name, stage="pipeline", exc=exc
-            )
+            ),
+            model=model_id,
+            profile=profile_obj.name,
         )
 
     try:
@@ -395,8 +555,9 @@ async def evaluate_combination(
             document,
             metadata={
                 "document": pdf_name,
-                "pipeline_path": path,
-                "model": request.model or "",
+                "pipeline_path": "grounded",
+                "model": model_id,
+                "profile": profile_obj.name,
                 "harness_version": HARNESS_VERSION,
             },
         )
@@ -411,7 +572,9 @@ async def evaluate_combination(
         return PathResult.from_failure(
             EvaluationFailure.from_exception(
                 path=path, fixture=fixture_name, stage="export", exc=exc
-            )
+            ),
+            model=model_id,
+            profile=profile_obj.name,
         )
 
     try:
@@ -436,13 +599,17 @@ async def evaluate_combination(
         return PathResult.from_failure(
             EvaluationFailure.from_exception(
                 path=path, fixture=fixture_name, stage="scoring", exc=exc
-            )
+            ),
+            model=model_id,
+            profile=profile_obj.name,
         )
 
     return PathResult(
         path=path,
         fixture=fixture_name,
         status="scored",
+        model=model_id,
+        profile=profile_obj.name,
         export_source=CANONICAL_EXPORT_SOURCE,
         export_path=str(export_path),
         document_artifact_path=str(document_path),
@@ -500,24 +667,34 @@ def hardware_fingerprint() -> dict[str, Any]:
     return info
 
 
-def prompt_provenance() -> dict[str, Any]:
-    """Record the prompt revisions and digests the runs used."""
-    from omniscribe.core.grounded.prompted import (
-        DEFAULT_GROUNDING_PROMPT,
-        GROUNDED_PROMPT_VERSION,
+def prompt_provenance(
+    models: Sequence[str] = (DEFAULT_GROUNDED_MODEL,),
+    *,
+    explicit_profile: str | None = None,
+) -> dict[str, Any]:
+    """Record the grounded prompt revisions and per-model profile digests."""
+    profiles_info: dict[str, dict[str, str]] = {}
+    for model_id in models:
+        profile = resolve_grounded_profile(model_id, explicit_profile=explicit_profile)
+        profiles_info[model_id] = {
+            "profile": profile.name,
+            "parser_format": profile.parser_format,
+            "coordinate_space": profile.coordinate_space,
+            "version": GROUNDED_PROMPT_VERSION,
+            "sha256": _sha256_text(profile.prompt),
+        }
+    primary = resolve_grounded_profile(
+        models[0] if models else DEFAULT_GROUNDED_MODEL,
+        explicit_profile=explicit_profile,
     )
-    from omniscribe.core.ocr.prompts import PROMPT_VERSION as OCR_PROMPT_VERSION
-
     return {
         "grounded": {
             "version": GROUNDED_PROMPT_VERSION,
-            "module": "omniscribe.core.grounded.prompted",
-            "sha256": _sha256_text(DEFAULT_GROUNDING_PROMPT),
+            "module": "omniscribe.core.grounded.profiles",
+            "profile": primary.name,
+            "sha256": _sha256_text(primary.prompt),
         },
-        "hybrid_ocr": {
-            "version": OCR_PROMPT_VERSION,
-            "module": "omniscribe.core.ocr.prompts",
-        },
+        "profiles": profiles_info,
     }
 
 
@@ -548,9 +725,9 @@ def corpus_provenance(jobs: Sequence[tuple[str, str]]) -> dict[str, Any]:
         "corpus_id": corpus_id,
         "fixtures": fixtures,
         "note": (
-            "dense.pdf / notes.pdf ground truth was bootstrapped from this "
-            "pipeline's own output, so their absolute scores are not an "
-            "independent accuracy measurement."
+            "dense.pdf / notes.pdf ground truth was bootstrapped from earlier "
+            "pipeline output, so their absolute scores are best used for "
+            "regression tracking rather than absolute cross-system comparison."
         ),
     }
 
@@ -566,12 +743,17 @@ def build_provenance(
     report_path: Path,
 ) -> dict[str, Any]:
     """Assemble the reproducibility record written next to every report."""
+    raw_profile = getattr(args, "profile", None)
+    explicit_profile = None if raw_profile in (None, "", "auto") else str(raw_profile)
+    replay_dir = getattr(args, "replay", None)
+    record_dir = getattr(args, "record_responses", None)
     return {
         "harness": {
             "script": "scripts/confidence_eval.py",
             "version": HARNESS_VERSION,
             "report_schema": REPORT_SCHEMA,
             "scored_artifact": CANONICAL_EXPORT_SOURCE,
+            "mode": "replay" if replay_dir else "live",
         },
         "run": {
             "started_at": started_at.isoformat(),
@@ -579,11 +761,14 @@ def build_provenance(
             "wall_seconds": (finished_at - started_at).total_seconds(),
         },
         "endpoint": {
-            "api_base": args.api_base,
+            "api_base": None if replay_dir else args.api_base,
+            "replay_dir": str(replay_dir) if replay_dir else None,
+            "record_dir": str(record_dir) if record_dir else None,
             "models": {path: model_for(args, path) for path in paths},
         },
         "settings": {
             "paths": list(paths),
+            "profile": explicit_profile or "auto",
             "document_processors": list(args.processors),
             "max_image_dim": args.max_image_dim,
             "dpi": args.dpi,
@@ -592,7 +777,9 @@ def build_provenance(
             "score_markdown": args.score_markdown,
             "allow_partial": args.allow_partial,
         },
-        "prompts": prompt_provenance(),
+        "prompts": prompt_provenance(
+            [model_for(args, p) for p in paths], explicit_profile=explicit_profile
+        ),
         "hardware": hardware_fingerprint(),
         "corpus": corpus_provenance(jobs),
         "raw_outputs": {
@@ -624,7 +811,8 @@ def render_report(console: Console, records: Sequence[PathResult]) -> None:
     """Print the geometric table plus the unmatched-block detail."""
     table = Table(title="Canonical-export confidence evaluation", show_lines=True)
     table.add_column("document")
-    table.add_column("path")
+    table.add_column("model")
+    table.add_column("profile")
     table.add_column("GT", justify="right")
     table.add_column("Pipe", justify="right")
     table.add_column("Matched", justify="right")
@@ -636,7 +824,7 @@ def render_report(console: Console, records: Sequence[PathResult]) -> None:
     scored = [record for record in records if record.confidence is not None]
     for record in scored:
         report = record.confidence
-        assert report is not None  # narrowed by the comprehension filter
+        assert report is not None
         latency = (
             f"{record.latency_seconds:.1f}"
             if record.latency_seconds is not None
@@ -645,6 +833,7 @@ def render_report(console: Console, records: Sequence[PathResult]) -> None:
         table.add_row(
             report.document,
             record.path,
+            record.profile or "-",
             str(report.gt_count),
             str(report.pipeline_count),
             str(len(report.matched)),
@@ -681,7 +870,7 @@ def render_markdown_report(console: Console, records: Sequence[PathResult]) -> N
         title="Canonical Markdown export (OmniDocBench metrics)", show_lines=True
     )
     table.add_column("document")
-    table.add_column("path")
+    table.add_column("model")
     table.add_column("GT md", justify="left")
     table.add_column("CER", justify="right")
     table.add_column("WER", justify="right")
@@ -696,7 +885,7 @@ def render_markdown_report(console: Console, records: Sequence[PathResult]) -> N
         table.add_row(
             report.document,
             record.path,
-            record.ground_truth_markdown_source,
+            record.ground_truth_markdown_source or "-",
             f"{report.cer:.3f}",
             f"{report.wer:.3f}",
             f"{report.bleu:.1f}",
@@ -712,7 +901,7 @@ def render_failures(console: Console, report: EvaluationReport) -> None:
     if not report.failures and not report.missing_combinations():
         return
     table = Table(title="Failures (incomplete requested evaluation)", show_lines=True)
-    table.add_column("path")
+    table.add_column("model")
     table.add_column("fixture")
     table.add_column("stage")
     table.add_column("error")
@@ -728,6 +917,40 @@ def render_failures(console: Console, report: EvaluationReport) -> None:
     for missing in report.missing_combinations():
         table.add_row(
             missing["path"], missing["fixture"], "missing", "-", "no record produced"
+        )
+    console.print(table)
+
+
+def render_regression_summary(
+    console: Console, regression: RegressionSummary | None
+) -> None:
+    """Print regression gate pass/fail summary when gates are configured."""
+    if regression is None:
+        return
+    if regression.passed:
+        console.print(
+            f"\n[green]Regression gates PASSED[/] "
+            f"(checked {regression.checked_records} record(s), "
+            f"matched {regression.matched_baseline_records} baseline record(s))"
+        )
+        return
+    table = Table(title="Regression gate violations", show_lines=True)
+    table.add_column("model")
+    table.add_column("fixture")
+    table.add_column("metric")
+    table.add_column("actual", justify="right")
+    table.add_column("limit", justify="right")
+    table.add_column("baseline", justify="right")
+    table.add_column("detail")
+    for violation in regression.violations:
+        table.add_row(
+            violation.path,
+            violation.fixture,
+            violation.metric,
+            f"{violation.actual:.3f}",
+            f"{violation.threshold:.3f}",
+            f"{violation.baseline:.3f}" if violation.baseline is not None else "-",
+            violation.message,
         )
     console.print(table)
 
@@ -762,11 +985,11 @@ def render_competitor_caveat(console: Console) -> None:
 # ---------------------------------------------------------------------------
 
 
-def resolve_paths(selection: str) -> tuple[str, ...]:
-    """Expand ``--path`` into the concrete list of pipelines to evaluate."""
-    if selection == "both":
-        return PATHS
-    return (selection,)
+def resolve_paths(args: argparse.Namespace | str) -> tuple[str, ...]:
+    """Resolve the evaluated model paths from CLI args."""
+    if isinstance(args, str):
+        return (args,)
+    return resolve_models(args)
 
 
 def resolve_out_dir(out_dir: str | None) -> Path:
@@ -792,18 +1015,33 @@ def select_jobs(fixtures: str | None) -> list[tuple[str, str]]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI. Markdown scoring is on by default — it is the
-    product's advertised output, so it is the default artifact under test."""
+    """Build the grounded-only multi-model CLI."""
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--path", choices=["both", "grounded", "hybrid"], default="both"
+        "--models",
+        default=None,
+        help=(
+            "Comma-separated grounded VLM model IDs to evaluate in a matrix "
+            f"(default: --grounded-model, i.e. {DEFAULT_GROUNDED_MODEL})"
+        ),
+    )
+    parser.add_argument(
+        "--grounded-model",
+        "--model",
+        dest="grounded_model",
+        default=DEFAULT_GROUNDED_MODEL,
+        help=f"Single grounded VLM model ID (default: {DEFAULT_GROUNDED_MODEL})",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["auto", *sorted(p.name for p in GROUNDED_MODEL_PROFILES)],
+        default="auto",
+        help="Optional grounded VLM prompt/parser profile override (default: auto)",
     )
     parser.add_argument("--api-base", default="http://localhost:1234/v1")
-    parser.add_argument("--grounded-model", default="qwen/qwen3-vl-8b")
-    parser.add_argument("--hybrid-model", default="allenai/olmocr-2-7b")
     parser.add_argument("--max-image-dim", type=int, default=1024)
     parser.add_argument("--iou-threshold", type=float, default=0.3)
     parser.add_argument("--dpi", type=int, default=200)
@@ -833,6 +1071,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report path (default: <out-dir>/report.json)",
     )
     parser.add_argument(
+        "--record-responses",
+        default=None,
+        help="Directory where raw per-page VLM responses will be saved for offline replay",
+    )
+    parser.add_argument(
+        "--replay",
+        default=None,
+        help="Replay recorded raw per-page VLM responses from this directory (fully offline)",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Path to a baseline report.json for CER/WER regression checks",
+    )
+    parser.add_argument(
+        "--max-cer-regression",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if CER increases by more than this delta vs --baseline",
+    )
+    parser.add_argument(
+        "--max-wer-regression",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if WER increases by more than this delta vs --baseline",
+    )
+    parser.add_argument(
+        "--min-recall",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if block recall drops below this floor",
+    )
+    parser.add_argument(
+        "--min-chrf",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if chrF drops below this floor",
+    )
+    parser.add_argument(
+        "--max-cer",
+        type=float,
+        default=None,
+        help="Fail with exit code 2 if absolute CER exceeds this ceiling",
+    )
+    parser.add_argument(
         "--score-markdown",
         dest="score_markdown",
         action="store_true",
@@ -860,6 +1143,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_regression_summary(
+    args: argparse.Namespace, records: Sequence[PathResult]
+) -> RegressionSummary | None:
+    """Evaluate baseline & threshold gates when any gate argument was passed."""
+    thresholds = RegressionThresholds(
+        max_cer_regression=args.max_cer_regression,
+        max_wer_regression=args.max_wer_regression,
+        min_recall=args.min_recall,
+        min_chrf=args.min_chrf,
+        max_cer=args.max_cer,
+    )
+    baseline_path = getattr(args, "baseline", None)
+    if not baseline_path and not thresholds.has_any():
+        return None
+
+    baseline_report: Mapping[str, Any] | None = None
+    if baseline_path:
+        path = Path(baseline_path)
+        if not path.exists():
+            raise SystemExit(f"baseline report not found: {path}")
+        baseline_report = json.loads(path.read_text(encoding="utf-8"))
+        # If the user supplied --baseline without explicit delta limits, enforce
+        # strict non-regression (0.01 CER / 0.02 WER tolerance) by default.
+        if not thresholds.has_any():
+            thresholds = RegressionThresholds(
+                max_cer_regression=0.01,
+                max_wer_regression=0.02,
+            )
+
+    return evaluate_regressions(
+        records,
+        baseline_report=baseline_report,
+        baseline_path=str(baseline_path) if baseline_path else None,
+        thresholds=thresholds,
+    )
+
+
 async def evaluate_all(
     *,
     args: argparse.Namespace,
@@ -867,13 +1187,7 @@ async def evaluate_all(
     jobs: Sequence[tuple[str, str]],
     out_dir: Path,
 ) -> list[PathResult]:
-    """Evaluate every requested ``(path, fixture)`` combination, in order.
-
-    One event loop for the whole run: the engines share process-wide state
-    (the hybrid aligner singleton, the LLM circuit-breaker registry) that is
-    not meant to be re-bound per document. A combination that fails becomes a
-    failure record; the loop continues so the report can account for it.
-    """
+    """Evaluate every requested ``(model, fixture)`` combination, in order."""
     settings = RuntimeSettings()
     records: list[PathResult] = []
     console = Console()
@@ -912,12 +1226,14 @@ def _print_record(
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the evaluation; return the process exit status."""
     args = build_parser().parse_args(argv)
+    if args.replay and args.record_responses:
+        raise SystemExit("--replay and --record-responses cannot be used together")
     args.processors = [
         name.strip() for name in str(args.processors).split(",") if name.strip()
     ]
 
     console = Console()
-    paths = resolve_paths(args.path)
+    paths = resolve_paths(args)
     jobs = select_jobs(args.fixtures)
     out_dir = resolve_out_dir(args.out_dir)
     report_path = Path(args.json_out) if args.json_out else out_dir / "report.json"
@@ -926,6 +1242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     records = asyncio.run(
         evaluate_all(args=args, paths=paths, jobs=jobs, out_dir=out_dir)
     )
+    regression = _build_regression_summary(args, records)
 
     report = EvaluationReport(
         requested_paths=list(paths),
@@ -941,6 +1258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_path=report_path,
         ),
         allow_partial=args.allow_partial,
+        regression=regression,
     )
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -953,21 +1271,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     console.print()
     render_markdown_report(console, records)
     render_failures(console, report)
+    render_regression_summary(console, regression)
     render_competitor_caveat(console)
     console.print(f"\n[bold]report:[/] {report_path}")
     console.print(f"[bold]raw outputs:[/] {out_dir}")
     console.print(
         f"[bold]status:[/] {report.status} "
-        f"({len(records)}/{len(paths) * len(jobs)} requested runs scored, "
+        f"({sum(1 for r in records if r.scored)}/{len(paths) * len(jobs)} requested runs scored, "
         f"{len(report.failures)} failed, {len(report.missing_combinations())} missing)"
     )
 
-    if report.exit_code() == EXIT_INCOMPLETE:
+    code = report.exit_code()
+    if code == EXIT_INCOMPLETE:
         console.print(
             "[red]Incomplete requested evaluation — failing.[/] "
             "Re-run with --allow-partial only if a partial run is intended."
         )
-    return report.exit_code()
+    elif code == EXIT_REGRESSION:
+        console.print("[red]Regression gate failed — failing with exit code 2.[/]")
+    return code
 
 
 __all__ = [
@@ -976,8 +1298,10 @@ __all__ = [
     "DATASET_DOWNLOAD_STATUS",
     "EXIT_INCOMPLETE",
     "EXIT_OK",
+    "EXIT_REGRESSION",
     "ILLUSTRATIVE_COMPETITOR_ROWS",
     "ILLUSTRATIVE_ROW_STATUS",
+    "HarnessError",
     "MarkdownScoreReport",
     "blocks_to_markdown",
     "build_parser",
@@ -995,15 +1319,22 @@ __all__ = [
     "extract_markdown_headings",
     "extract_markdown_tables",
     "load_ground_truth_markdown",
+    "load_replay_pages",
     "main",
     "model_for",
+    "model_slug",
+    "prompt_provenance",
     "render_competitor_caveat",
     "render_failures",
     "render_markdown_report",
+    "render_regression_summary",
     "render_report",
+    "replay_fixture_path",
+    "resolve_models",
     "resolve_out_dir",
     "resolve_paths",
     "run_path_document",
+    "save_recorded_pages",
     "score_markdown_pair",
     "select_jobs",
 ]

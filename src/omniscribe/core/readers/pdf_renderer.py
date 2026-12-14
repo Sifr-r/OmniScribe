@@ -101,8 +101,8 @@ def render_pdf_from_document_result(document_result: DocumentResult) -> bytes:
             return bytes(doc.tobytes())
 
         for page_data in pages:
-            page_w = float(page_data.width or 595)
-            page_h = float(page_data.height or 842)
+            page_w = max(200.0, float(page_data.width or 595))
+            page_h = max(200.0, float(page_data.height or 842))
             pdf_page = doc.new_page(width=page_w, height=page_h)
 
             margin_x = 50.0

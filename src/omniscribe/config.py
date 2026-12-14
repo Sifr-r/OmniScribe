@@ -14,7 +14,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import (
@@ -27,7 +27,7 @@ from pydantic_settings import (
 
 _LOGGER = logging.getLogger(__name__)
 
-DEFAULT_GROUNDED_MODEL: str = "qwen/qwen3-vl-8b"
+DEFAULT_GROUNDED_MODEL: str = "datalab-to/chandra-ocr-2"
 
 
 class _DecodeLenientComplexMixin:
@@ -122,23 +122,28 @@ class RuntimeSettings(BaseSettings):
         validation_alias=AliasChoices("LLM_API_KEY", "OMNISCRIBE_LLM_API_KEY"),
     )
     llm_model: str = Field(
-        default="allenai/olmocr-2-7b",
+        default=DEFAULT_GROUNDED_MODEL,
         validation_alias=AliasChoices("LLM_MODEL", "OMNISCRIBE_LLM_MODEL"),
     )
-    # ``LLM_MODEL`` is shared across the hybrid and grounded engines when no
-    # engine-specific override is provided. ``OMNISCRIBE_GROUNDED_MODEL``
+    # ``LLM_MODEL`` is shared across the grounded and legacy hybrid engines
+    # when no engine-specific override is provided. ``OMNISCRIBE_GROUNDED_MODEL``
     # remains the only dedicated alias for the grounded engine; the shared
-    # default is applied in :meth:`_default_grounded_model`.
+    # default is applied in :meth:`_inherit_llm_model_for_grounded`.
     grounded_model: str = Field(
         default=DEFAULT_GROUNDED_MODEL,
         validation_alias="OMNISCRIBE_GROUNDED_MODEL",
     )
+    grounded_profile: str | None = Field(
+        default=None,
+        validation_alias="OMNISCRIBE_GROUNDED_PROFILE",
+    )
+    ocr_pipeline_mode: Literal["grounded"] = Field(
+        default="grounded",
+        validation_alias="OCR_PIPELINE_MODE",
+    )
     ocr_dpi: int = Field(default=192, validation_alias="OCR_DPI", ge=36, le=600)
     ocr_concurrency: int = Field(
         default=3, validation_alias="OCR_CONCURRENCY", ge=1, le=32
-    )
-    ocr_dense_threshold: int = Field(
-        default=150, validation_alias="OCR_DENSE_THRESHOLD", ge=1, le=10000
     )
     ocr_max_image_dim: int = Field(
         default=1024, validation_alias="OCR_MAX_IMAGE_DIM", ge=128, le=8192
@@ -319,6 +324,32 @@ class RuntimeSettings(BaseSettings):
                 "OMNISCRIBE_RATE_LIMIT_PER_MIN",
             )
             return None
+
+    @field_validator("ocr_pipeline_mode", mode="before")
+    @classmethod
+    def _normalize_ocr_pipeline_mode(cls, value: object) -> str:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "grounded"
+        normalized = str(value).strip().lower()
+        if normalized != "grounded":
+            raise ValueError(
+                f"unsupported OCR pipeline mode '{normalized}'; legacy Surya/hybrid "
+                "mode was removed and only 'grounded' is supported"
+            )
+        return normalized
+
+    @field_validator("grounded_profile", mode="before")
+    @classmethod
+    def _normalize_grounded_profile(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        if not cleaned or cleaned == "auto":
+            return None
+        from omniscribe.core.grounded.profiles import resolve_grounded_profile
+
+        resolve_grounded_profile(None, explicit_profile=cleaned)
+        return cleaned
 
     @field_validator("state_backend", mode="before")
     @classmethod

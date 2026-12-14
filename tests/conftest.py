@@ -2,8 +2,6 @@
 Shared fixtures.
 
 - `examples_dir` / `example_pdfs` — on-disk sample documents under examples/.
-- `surya_aligner` — a real HybridAligner instance shared across the session
-  (Surya model load is ~5s, so we only want to pay it once).
 - `stub_ocr` — an OCRProcessor replacement that returns canned text without
   hitting LM Studio, so tests can run offline.
 - `cordis_env` / `harness_ctx` / `api_client` — plugin-harness boot
@@ -116,14 +114,6 @@ def example_pdfs(examples_dir: Path) -> dict[str, Path]:
     if missing:
         pytest.skip(f"example PDFs not found: {missing}")
     return paths
-
-
-@pytest.fixture(scope="session")
-def surya_aligner():
-    """Load HybridAligner once per session — Surya init is expensive."""
-    from omniscribe.core.aligner import HybridAligner
-
-    return HybridAligner()
 
 
 class _StubOCR:

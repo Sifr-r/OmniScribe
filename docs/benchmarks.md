@@ -92,46 +92,58 @@ Full OmniDocBench-style scoring (CER, WER, BLEU, chrF, Heading F1, Table Similar
 uv run python scripts/confidence_eval.py --score-markdown   # explicit; also the default
 ```
 
-### Targeting Specific Pipeline Paths
-Evaluate only the hybrid path (Surya detection + OCR refinement + local processors):
+### Multi-Model Grounded Evaluation
+Compare multiple 2025/2026 grounded VLM OCR models in a single run (each model auto-selects its native prompt/parser profile unless overridden via `--profile`):
 ```bash
-uv run python scripts/confidence_eval.py --path hybrid --score-markdown
+uv run python scripts/confidence_eval.py \
+  --models datalab-to/chandra-ocr-2,deepseek-ai/DeepSeek-OCR-2,zai-org/GLM-OCR
 ```
 
-Evaluate only the grounded VLM path (Qwen-VL / GLM-OCR direct bbox detection):
+### Offline Recording, Replay & CI Regression Gates
+Record raw per-page VLM responses once against a live endpoint, then replay them deterministically in CI with zero GPU or network calls:
 ```bash
-uv run python scripts/confidence_eval.py --path grounded --score-markdown
+# Record raw VLM responses:
+uv run python scripts/confidence_eval.py --record-responses reports/eval_replay
+
+# Replay checked-in multi-protocol fixtures offline + enforce quality gates:
+uv run python scripts/confidence_eval.py \
+  --replay tests/fixtures/eval_replay \
+  --models datalab-to/chandra-ocr-2,deepseek-ai/DeepSeek-OCR-2,zai-org/GLM-OCR \
+  --fixtures digital.pdf \
+  --min-recall 0.95 --min-chrf 90.0
+
+# Compare against a baseline report.json (exits 2 on regression):
+uv run python scripts/confidence_eval.py \
+  --baseline baseline_report.json \
+  --max-cer-regression 0.02 --max-wer-regression 0.03
 ```
 
 ### Exit status and machine-readable output
-- An evaluation is **complete** only when every requested `(path, fixture)`
-  combination produced a scored export. Anything else exits **non-zero (1)**:
-  a crashed path, an unreachable endpoint, a pipeline that recorded no
-  `DocumentResult`, or a run that dropped pages (`last_failed_pages`). An
-  engine that warns and emits an empty page would otherwise be scored as a
-  legitimately terrible export instead of a failed evaluation.
-- `--allow-partial` is the only way to exit 0 on an incomplete run. It is
-  explicit on the CLI, and the gaps stay in the report; the run is still marked
-  `partial`, never `complete`.
+- **Exit `0`**: every requested `(model, fixture)` combination produced a scored export and passed all configured regression gates.
+- **Exit `1`**: incomplete evaluation (a run raised, an unreachable endpoint, missing `DocumentResult`, or dropped pages in `last_failed_pages`). `--allow-partial` downgrades incomplete status to exit `0` while preserving every gap in the report.
+- **Exit `2`**: evaluation completed, but one or more regression gates (`--baseline` CER/WER deltas, `--min-recall`, `--min-chrf`, `--max-cer`) failed.
 - `<out-dir>/report.json` (override with `--json-out`) holds the
   machine-readable result: `status`, `exit_code`, `requested`, per-`record`
-  metrics (`confidence` + `markdown`, plus `export_path`, `export_source`,
+  metrics (`model`, `profile`, `confidence` + `markdown`, plus `export_path`, `export_source`,
   `document_artifact_path`, `latency_seconds`, `ground_truth_markdown_source`),
-  the `failures` list (`path`, `fixture`, `stage`, `error_type`, `message`),
-  the `missing` requested combinations, and `provenance` (harness version,
-  models, endpoint, request settings, prompt versions/digests, hardware, corpus
-  digests, and where the raw outputs were written).
-- Raw per-run outputs are written next to the report: `export.md` (the scored
-  canonical Markdown), `document.json` (the rich `DocumentResult` the export
-  was built from) and `output.pdf` (the pipeline's searchable-PDF output).
+  the `failures` list, `missing`, `regression` gate summary, and `provenance`.
+- Raw per-run outputs are written next to the report: `export.md`, `document.json`, and `output.pdf`.
 
 ### Options & Parameter Flags
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--path` | `both` | Pipeline to evaluate: `both`, `grounded`, or `hybrid` |
+| `--models` | `--grounded-model` | Comma-separated grounded VLM model IDs to evaluate in a matrix |
+| `--grounded-model` / `--model` | `datalab-to/chandra-ocr-2` | Single grounded VLM model ID |
+| `--profile` | `auto` | Grounded prompt/parser profile override (`auto`, `chandra`, `deepseek_ocr`, `lighton_ocr`, `paddleocr_vl`, `dots_ocr`, `glm_ocr`, `qwen_vl`, `generic_json`) |
 | `--api-base` | `http://localhost:1234/v1` | OpenAI-compatible endpoint (LM Studio / Ollama / vLLM) |
-| `--grounded-model` | `qwen/qwen3-vl-8b` | Model for grounded layout detection |
-| `--hybrid-model` | `allenai/olmocr-2-7b` | Model for hybrid text refinement |
+| `--record-responses` | `None` | Directory to record raw per-page VLM responses for future `--replay` |
+| `--replay` | `None` | Replay recorded raw per-page VLM responses offline (no network calls) |
+| `--baseline` | `None` | Baseline `report.json` for CER/WER regression checks |
+| `--max-cer-regression` | `None` | Fail with exit code `2` if CER rises more than this delta vs `--baseline` |
+| `--max-wer-regression` | `None` | Fail with exit code `2` if WER rises more than this delta vs `--baseline` |
+| `--min-recall` | `None` | Fail with exit code `2` if block recall drops below this floor |
+| `--min-chrf` | `None` | Fail with exit code `2` if chrF drops below this floor |
+| `--max-cer` | `None` | Fail with exit code `2` if absolute CER exceeds this ceiling |
 | `--score-markdown` | `True` | Score the canonical Markdown export (CER, WER, BLEU, chrF, heading F1, table sim) |
 | `--no-markdown` | - | Skip the canonical-export Markdown metrics |
 | `--max-image-dim` | `1024` | Maximum page rasterization dimension in pixels |

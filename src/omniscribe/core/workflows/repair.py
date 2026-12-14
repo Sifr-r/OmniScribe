@@ -1,10 +1,9 @@
 """Quality repair loop — selective re-OCR of below-target blocks (spec §3.2).
 
 Engine-agnostic: :class:`QualityRepairLoop` owns the
-estimate → re-OCR → accept decision while each engine supplies the
-per-block re-OCR coroutine (hybrid: crop → ``perform_ocr_on_crop``;
-grounded: ``PromptedGroundedOCR.ocr_crop``). Observer callbacks carry
-the ``block_retry`` / ``block_revised`` / ``quality_summary`` events to
+estimate → re-OCR → accept decision while the grounded engine supplies the
+per-block re-OCR coroutine (``PromptedGroundedOCR.ocr_crop``). Observer callbacks
+carry the ``block_retry`` / ``block_revised`` / ``quality_summary`` events to
 whatever transport the API layer wires up (see ``core/callbacks.py``).
 
 Default-off policy: engines only run the loop when they receive a
@@ -143,6 +142,11 @@ class QualityRepairLoop:
                 continue
 
             initial_conf = conf
+            initial_agreement = (
+                token_agreement(text, layer_text) if layer_text is not None else 1.0
+            )
+            best_agreement = initial_agreement
+            was_repaired = False
             for attempt in range(1, opts.max_retries + 1):
                 if on_block_retry is not None:
                     await on_block_retry(
@@ -171,15 +175,27 @@ class QualityRepairLoop:
 
                 new_estimated = self._estimate(new_text)
                 new_conf: float = 0.0 if new_estimated is None else new_estimated
-                # F1.8 audit fix: a custom estimator may return None
-                # for "I don't know"; treating None as 0.0 here keeps
-                # the stall guard from crashing on None ordering.
-                if new_conf <= conf:
-                    break  # stall guard: keep the best text seen so far
+                new_agreement = (
+                    token_agreement(new_text, layer_text)
+                    if layer_text is not None
+                    else best_agreement
+                )
+                improved_conf = new_conf > conf
+                improved_layer_agreement = (
+                    layer_text is not None
+                    and new_conf >= conf
+                    and new_agreement > best_agreement
+                )
+                # Stall guard: keep the best text seen so far unless either
+                # shape confidence rose or embedded text-layer agreement rose
+                # without losing confidence (fixes fluent-hallucination repair).
+                if not improved_conf and not improved_layer_agreement:
+                    break
                 page_blocks[block_idx] = (bbox, new_text.strip())
                 # The accepted revision becomes the next attempt's
                 # "previous text" so the re-OCR prompt stays informed.
                 text = new_text.strip()
+                was_repaired = True
                 if on_block_revised is not None:
                     await on_block_revised(
                         page_idx,
@@ -191,11 +207,14 @@ class QualityRepairLoop:
                         new_conf,
                     )
                 conf = new_conf
-                if conf >= opts.target:
+                best_agreement = new_agreement
+                if conf >= opts.target and not _text_layer_mismatch(
+                    text, conf, layer_text
+                ):
                     break
 
             confidences.append(conf)
-            if conf > initial_conf:
+            if was_repaired or conf > initial_conf:
                 repaired_count += 1
             if conf < opts.target:
                 below_target_count += 1

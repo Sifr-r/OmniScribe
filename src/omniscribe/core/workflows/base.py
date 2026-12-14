@@ -150,12 +150,11 @@ CancelCheck = Callable[[], bool]
 class OCRCancelled(BaseException):
     """Raised by the OCR engines when the cooperative cancel-check fires.
 
-    Inherits from :class:`BaseException` (not :class:`Exception`) so the
-    per-page isolation blocks in :meth:`HybridEngine._ocr_pages` and
-    :meth:`HybridEngine._refine_pages` do not swallow the signal as a
-    page-level failure. The API layer catches it and translates it into
-    a 503 Service Unavailable with ``cancelled: true`` so the WebSocket
-    cancel handshake actually short-circuits the VLM spend.
+    Inherits from :class:`BaseException` (not :class:`Exception`) so per-page
+    isolation blocks in :class:`GroundedEngine` and :class:`PromptedGroundedOCR`
+    do not swallow the signal as a page-level failure. The API layer catches it
+    and translates it into a 503 Service Unavailable with ``cancelled: true``
+    so the WebSocket cancel handshake actually short-circuits the VLM spend.
 
     Phase 3 fix for report finding 2.1 (HIGH) — see
     deep refactor report §2.1 (preserved in Git history).
@@ -164,7 +163,7 @@ class OCRCancelled(BaseException):
 
 class EngineBase:
     """
-    Base class for OCR workflows (Hybrid and Grounded).
+    Base class for OCR workflows (:class:`GroundedEngine`).
 
     Provides three pieces of shared machinery:
 
@@ -173,8 +172,7 @@ class EngineBase:
     2. Text-only post-processing helpers (``_cross_page_merge``,
        ``_run_spellcheck``).
     3. The post-process → assemble → emit pipeline (:meth:`_build_document_result`
-       and :meth:`_emit`) that both engines route their final pages through so
-       the output-writing code path lives in exactly one place.
+       and :meth:`_emit`) so the output-writing code path lives in one place.
 
     Subclasses are expected to accept ``output_writer`` and
     ``document_processors`` in their ``__init__`` and forward them via

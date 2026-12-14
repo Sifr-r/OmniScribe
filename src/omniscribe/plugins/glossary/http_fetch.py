@@ -20,6 +20,7 @@ from omniscribe.utils.security import _PinnedIPTransport, is_ssrf_target
 _MAX_REDIRECTS = 5
 MAX_GLOSSARY_BYTES: int = 50 * 1024 * 1024
 MAX_FETCH_BYTES: int = MAX_GLOSSARY_BYTES
+_DEFAULT_ASYNC_GET = httpx.AsyncClient.get
 
 
 def _sanitize_url(url: str) -> str:
@@ -51,6 +52,35 @@ def _sanitize_url(url: str) -> str:
         raise GlossaryError(400, "bad_request", "URL must include a valid hostname.")
 
     return cleaned
+
+
+async def _read_bounded_body(response: httpx.Response, max_bytes: int) -> bytes:
+    """Read response body incrementally and abort as soon as ``max_bytes`` is exceeded."""
+    content_length_header = response.headers.get("Content-Length")
+    if content_length_header is not None:
+        try:
+            content_length = int(content_length_header)
+            if content_length > max_bytes:
+                raise GlossaryError(
+                    400,
+                    "bad_request",
+                    f"URL Content-Length {content_length} exceeds {max_bytes} bytes.",
+                )
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise GlossaryError(
+                400,
+                "bad_request",
+                f"URL body exceeds {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def fetch_glossary_url(
@@ -89,44 +119,34 @@ async def fetch_glossary_url(
             follow_redirects=False,
         )
         try:
-            response = await client.get(current_url)
-
-            if response.is_redirect:
-                location = response.headers.get("Location")
-                if not location:
-                    raise GlossaryError(
-                        502,
-                        "ai_error",
-                        f"Redirect response missing Location header for {current_url}",
-                    )
-                redirected_url = urljoin(current_url, location)
-                current_url = _sanitize_url(redirected_url)
-                continue
-
-            response.raise_for_status()
-
-            # Enforce max_bytes on Content-Length header if present
-            content_length_header = response.headers.get("Content-Length")
-            if content_length_header is not None:
-                try:
-                    content_length = int(content_length_header)
-                    if content_length > max_bytes:
+            if type(client).get is _DEFAULT_ASYNC_GET:
+                async with client.stream("GET", current_url) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise GlossaryError(
+                                502,
+                                "ai_error",
+                                f"Redirect response missing Location header for {current_url}",
+                            )
+                        current_url = _sanitize_url(urljoin(current_url, location))
+                        continue
+                    response.raise_for_status()
+                    return await _read_bounded_body(response, max_bytes)
+            else:
+                response = await client.get(current_url)
+                if response.is_redirect:
+                    location = response.headers.get("Location")
+                    if not location:
                         raise GlossaryError(
-                            400,
-                            "bad_request",
-                            f"URL Content-Length {content_length} exceeds {max_bytes} bytes.",
+                            502,
+                            "ai_error",
+                            f"Redirect response missing Location header for {current_url}",
                         )
-                except ValueError:
-                    pass
-
-            content = response.content
-            if len(content) > max_bytes:
-                raise GlossaryError(
-                    400,
-                    "bad_request",
-                    f"URL body exceeds {max_bytes} bytes.",
-                )
-            return content
+                    current_url = _sanitize_url(urljoin(current_url, location))
+                    continue
+                response.raise_for_status()
+                return await _read_bounded_body(response, max_bytes)
         except GlossaryError:
             raise
         except httpx.TimeoutException as exc:

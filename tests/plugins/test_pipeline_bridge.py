@@ -2,39 +2,21 @@
 
 from __future__ import annotations
 
-import sys
-import types
 from typing import Any
 
 import pytest
 
 from omniscribe.config import RuntimeSettings, load_settings
-from omniscribe.core.document import DenseMode, SpellcheckMode
+from omniscribe.core.document import SpellcheckMode
 from omniscribe.core.grounded.prompted import PromptedGroundedOCR
 from omniscribe.core.imaging.page_preprocess import (
     LocalPagePreprocessor,
     PagePreprocessingOptions,
 )
-from omniscribe.core.ocr.processor import OCRProcessor
 from omniscribe.core.workflows.repair import RepairOptions
 from omniscribe.plugins.errors import PluginError
 from omniscribe.plugins.ocr import pipeline_bridge
 from omniscribe.plugins.ocr.schemas import OCRRequest
-
-
-@pytest.fixture()
-def fake_aligner_module(monkeypatch: pytest.MonkeyPatch) -> object:
-    """Stub ``omniscribe.core.aligner`` so hybrid builds never load Surya."""
-    sentinel = object()
-    module = types.ModuleType("omniscribe.core.aligner")
-
-    def get_shared_hybrid_aligner() -> object:
-        return sentinel
-
-    module.get_shared_hybrid_aligner = get_shared_hybrid_aligner  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "omniscribe.core.aligner", module)
-    return sentinel
-
 
 # -- build_pipeline --------------------------------------------------------------
 
@@ -54,27 +36,29 @@ def test_build_pipeline_grounded_assembles_grounded_engine() -> None:
     assert pipeline.grounded_backend.model == "qwen/qwen3-vl-8b"
 
 
-def test_build_pipeline_hybrid_uses_shared_aligner_and_preprocessor(
-    fake_aligner_module: object,
-) -> None:
+def test_build_pipeline_attaches_preprocessor_and_profile() -> None:
     settings = load_settings()
-    request = OCRRequest(pipeline_mode="hybrid", denoise="true")  # type: ignore[arg-type]
+    request = OCRRequest(
+        pipeline_mode="grounded",
+        grounded_profile="deepseek_ocr",
+        denoise="true",  # type: ignore[arg-type]
+    )
     pipeline = pipeline_bridge.build_pipeline(settings, request)
-    assert pipeline.grounded_backend is None
-    engine = pipeline._engine
-    assert engine.aligner is fake_aligner_module  # type: ignore[attr-defined]
-    # a per-page toggle implies preprocessing is on
-    assert isinstance(engine.page_preprocessor, LocalPagePreprocessor)  # type: ignore[attr-defined]
+    assert isinstance(pipeline.grounded_backend, PromptedGroundedOCR)
+    assert pipeline.grounded_backend.profile.name == "deepseek_ocr"
+    assert pipeline.grounded_backend.clamp_local_concurrency is True
+    assert isinstance(pipeline._engine.page_preprocessor, LocalPagePreprocessor)
 
-    off = pipeline_bridge.build_pipeline(settings, OCRRequest(pipeline_mode="hybrid"))
-    assert off._engine.page_preprocessor is None  # type: ignore[attr-defined]
+    off = pipeline_bridge.build_pipeline(settings, OCRRequest(pipeline_mode="grounded"))
+    assert off._engine.page_preprocessor is None
 
 
 def test_build_pipeline_falls_back_to_settings_llm_coordinates() -> None:
     settings = load_settings()
     request = OCRRequest(pipeline_mode="grounded")
     pipeline = pipeline_bridge.build_pipeline(settings, request)
-    assert pipeline.grounded_backend.model == settings.llm_model  # type: ignore[union-attr]
+    assert isinstance(pipeline.grounded_backend, PromptedGroundedOCR)
+    assert pipeline.grounded_backend.model == settings.llm_model
 
 
 def test_build_pipeline_rejects_ssrf_blocked_api_base() -> None:
@@ -127,9 +111,10 @@ def test_build_pipeline_foreign_origin_does_not_attach_settings_key(
         api_base="http://custom-host:8000/v1",
     )
     pipeline = pipeline_bridge.build_pipeline(settings, request)
-    assert pipeline.grounded_backend.api_key == ""  # type: ignore[union-attr]
+    assert isinstance(pipeline.grounded_backend, PromptedGroundedOCR)
+    assert pipeline.grounded_backend.api_key == ""
     # Plain HTTP URL is rewritten with resolved IP
-    assert pipeline.grounded_backend.api_base == "http://192.168.1.50:8000/v1"  # type: ignore[union-attr]
+    assert pipeline.grounded_backend.api_base == "http://192.168.1.50:8000/v1"
 
     # 2. Foreign origin with user key receives user key
     request_with_key = OCRRequest(
@@ -138,7 +123,8 @@ def test_build_pipeline_foreign_origin_does_not_attach_settings_key(
         api_key="user-provided-key",
     )
     pipeline2 = pipeline_bridge.build_pipeline(settings, request_with_key)
-    assert pipeline2.grounded_backend.api_key == "user-provided-key"  # type: ignore[union-attr]
+    assert isinstance(pipeline2.grounded_backend, PromptedGroundedOCR)
+    assert pipeline2.grounded_backend.api_key == "user-provided-key"
 
     # 3. Same origin receives settings key
     request_same = OCRRequest(
@@ -146,12 +132,12 @@ def test_build_pipeline_foreign_origin_does_not_attach_settings_key(
         api_base="http://localhost:1234/v1/custom",
     )
     pipeline3 = pipeline_bridge.build_pipeline(settings, request_same)
-    assert pipeline3.grounded_backend.api_key == "server-super-secret"  # type: ignore[union-attr]
+    assert isinstance(pipeline3.grounded_backend, PromptedGroundedOCR)
+    assert pipeline3.grounded_backend.api_key == "server-super-secret"
 
 
-@pytest.mark.parametrize("pipeline_mode", ["grounded", "hybrid"])
 def test_build_pipeline_pins_transport_to_resolved_ip_for_https(
-    monkeypatch: pytest.MonkeyPatch, pipeline_mode: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An HTTPS ``api_base`` must keep its hostname *and* pin its transport.
 
@@ -205,17 +191,13 @@ def test_build_pipeline_pins_transport_to_resolved_ip_for_https(
     )
 
     request = OCRRequest(
-        pipeline_mode=pipeline_mode,  # type: ignore[arg-type]
+        pipeline_mode="grounded",
         api_base="https://vlm.example.internal/v1",
     )
     pipeline = pipeline_bridge.build_pipeline(settings, request)
 
-    engine_backend = (
-        pipeline.grounded_backend
-        if pipeline.grounded_backend is not None
-        else getattr(pipeline._engine, "ocr_processor", None)
-    )
-    assert isinstance(engine_backend, (PromptedGroundedOCR, OCRProcessor))
+    engine_backend = pipeline.grounded_backend
+    assert isinstance(engine_backend, PromptedGroundedOCR)
 
     # The hostname survives, so TLS SNI / certificate validation still work.
     assert engine_backend.api_base == "https://vlm.example.internal/v1"
@@ -225,9 +207,8 @@ def test_build_pipeline_pins_transport_to_resolved_ip_for_https(
     assert getattr(engine_backend, "_pinned_http_client", None) is not None
 
 
-@pytest.mark.parametrize("pipeline_mode", ["grounded", "hybrid"])
 async def test_ocr_pipeline_aclose_releases_pinned_transport(
-    monkeypatch: pytest.MonkeyPatch, pipeline_mode: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The pipeline owns the pinned client and must release it exactly once.
 
@@ -263,7 +244,7 @@ async def test_ocr_pipeline_aclose_releases_pinned_transport(
     pipeline = pipeline_bridge.build_pipeline(
         settings,
         OCRRequest(
-            pipeline_mode=pipeline_mode,  # type: ignore[arg-type]
+            pipeline_mode="grounded",
             api_base="https://vlm.example.internal/v1",
         ),
     )
@@ -282,7 +263,6 @@ def test_resolve_run_kwargs_maps_request_fields() -> None:
     settings = load_settings()
     request = OCRRequest.model_validate(
         {
-            "dense_mode": "on",
             "spellcheck": "en-US",
             "pages": "1-3",
             "quality_target": "0.9",
@@ -291,7 +271,7 @@ def test_resolve_run_kwargs_maps_request_fields() -> None:
         }
     )
     kwargs = pipeline_bridge.resolve_run_kwargs(settings, request)
-    assert kwargs["dense_mode"] is DenseMode.ALWAYS
+    assert "dense_mode" not in kwargs
     assert kwargs["spellcheck"] == SpellcheckMode("en-US")
     assert kwargs["pages"] == "1-3"
     repair = kwargs["repair_options"]
@@ -320,47 +300,42 @@ def test_resolve_run_kwargs_invalid_spellcheck_falls_back_to_none() -> None:
     assert kwargs["spellcheck"] is SpellcheckMode.NONE
 
 
-def test_resolve_run_kwargs_grounded_skips_preprocessing_options() -> None:
+def test_resolve_run_kwargs_grounded_forwards_preprocessing_options() -> None:
     settings = load_settings()
     kwargs = pipeline_bridge.resolve_run_kwargs(
         settings,
         OCRRequest(pipeline_mode="grounded", denoise="true"),  # type: ignore[arg-type]
     )
-    assert "preprocessing_options" not in kwargs
+    options = kwargs["preprocessing_options"]
+    assert isinstance(options, PagePreprocessingOptions)
+    assert options.enabled is True
+    assert options.denoise is True
+    assert "quality_routing_options" not in kwargs
 
 
-def test_processing_defaults_and_request_overrides_reach_both_engines() -> None:
-    settings = RuntimeSettings(
-        ocr_dpi=300, ocr_concurrency=4, ocr_max_image_dim=2048, ocr_dense_threshold=200
-    )
-    expected = {
-        "dpi": 300,
-        "concurrency": 4,
-        "max_image_dim": 2048,
-        "dense_threshold": 200,
-    }
+def test_processing_defaults_and_request_overrides_reach_grounded_engine() -> None:
+    settings = RuntimeSettings(ocr_dpi=300, ocr_concurrency=4, ocr_max_image_dim=2048)
     kwargs = pipeline_bridge.resolve_run_kwargs(settings, OCRRequest())
-    assert {key: kwargs[key] for key in expected} == expected
+    assert kwargs["dpi"] == 300
+    assert kwargs["concurrency"] == 4
     request = OCRRequest(
         pipeline_mode="grounded",
         dpi=400,
         concurrency=2,
         max_image_dim=1536,
-        dense_threshold=100,
     )
     kwargs = pipeline_bridge.resolve_run_kwargs(settings, request)
-    assert kwargs["dense_threshold"] == 100
     pipeline = pipeline_bridge.build_pipeline(settings, request)
     backend = pipeline.grounded_backend
     assert backend is not None
     assert backend.dpi == kwargs["dpi"] == 400  # type: ignore[attr-defined]
     assert backend.concurrency == kwargs["concurrency"] == 2  # type: ignore[attr-defined]
-    assert backend.max_image_dim == kwargs["max_image_dim"] == 1536  # type: ignore[attr-defined]
+    assert backend.max_image_dim == 1536  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
     "field,value",
-    [("dpi", 0), ("concurrency", 33), ("max_image_dim", -1), ("dense_threshold", 0)],
+    [("dpi", 0), ("concurrency", 33), ("max_image_dim", -1)],
 )
 def test_processing_options_reject_invalid_limits(field: str, value: int) -> None:
     from pydantic import ValidationError
@@ -444,7 +419,7 @@ async def test_run_pipeline_adapts_callbacks_into_simple_frames() -> None:
     # core (page_idx, exc) → human warning text (page numbers are 1-based)
     assert warnings == ["Warning on page 4: boom"]
     assert pipeline.calls["trust_model_id"] == "some-model"
-    assert pipeline.calls["dense_mode"] is DenseMode.AUTO
+    assert "dense_mode" not in pipeline.calls
 
 
 async def test_run_pipeline_without_adapters_passes_none_callbacks() -> None:

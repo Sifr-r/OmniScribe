@@ -6,8 +6,9 @@ import 'package:omniscribe_client/shared/widgets/app_card.dart';
 import 'package:omniscribe_client/shared/widgets/app_select.dart';
 import 'package:omniscribe_client/shared/widgets/app_toggle.dart';
 
-/// Subwidget for configuring OCR execution options including target model dropdown,
-/// whitespace recall toggle, text layer recall toggle, and advanced pipeline parameters.
+/// Subwidget for configuring grounded OCR execution options including target
+/// model, grounded VLM protocol profile, text-layer verification, DPI, and
+/// concurrency.
 class ExecutionOptionsSection extends StatefulWidget {
   const ExecutionOptionsSection({
     super.key,
@@ -29,9 +30,40 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
   static const List<({String id, String label, String subtitle})> _knownModels =
       [
     (
-      id: 'allenai/olmocr-2-7b',
-      label: 'olmOCR 2 7B',
-      subtitle: 'Default specialized document OCR VLM',
+      id: 'datalab-to/chandra-ocr-2',
+      label: 'Chandra OCR 2 (Datalab)',
+      subtitle:
+          'Default Surya-free grounded VLM — 90+ languages, tables, handwriting',
+    ),
+    (
+      id: 'PaddlePaddle/PaddleOCR-VL',
+      label: 'PaddleOCR-VL (0.9B)',
+      subtitle: 'Apache 2.0 compact VLM with top OmniDocBench accuracy',
+    ),
+    (
+      id: 'zai-org/GLM-OCR',
+      label: 'GLM-OCR (0.9B)',
+      subtitle: 'MIT-licensed fast OCR VLM for Ollama, LM Studio & vLLM',
+    ),
+    (
+      id: 'lightonai/LightOnOCR-2-1B-bbox',
+      label: 'LightOnOCR-2 1B (BBox)',
+      subtitle: 'Ultra-fast Apache 2.0 end-to-end grounded OCR VLM',
+    ),
+    (
+      id: 'deepseek-ai/DeepSeek-OCR-2',
+      label: 'DeepSeek-OCR-2 (3B MoE)',
+      subtitle: 'DeepEncoder V2 grounded markdown & math OCR (vLLM)',
+    ),
+    (
+      id: 'rednote-hilab/dots.ocr',
+      label: 'dots.ocr (1.7B)',
+      subtitle: 'MIT multilingual layout + OCR JSON VLM',
+    ),
+    (
+      id: 'qwen/qwen3-vl-8b',
+      label: 'Qwen3-VL 8B',
+      subtitle: 'General-purpose grounded vision-language model',
     ),
     (
       id: 'google/gemini-2.5-flash',
@@ -43,10 +75,54 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
       label: 'GPT-4o mini',
       subtitle: 'Efficient multimodal cloud processing',
     ),
+  ];
+
+  static const List<({String id, String label, String subtitle})>
+      _knownProfiles = [
     (
-      id: 'meta-llama/llama-3.2-11b-vision',
-      label: 'Llama 3.2 11B Vision',
-      subtitle: 'Open-weights vision-language model',
+      id: 'auto',
+      label: 'Auto-detect from Model',
+      subtitle: 'Selects native prompt and parser automatically',
+    ),
+    (
+      id: 'chandra',
+      label: 'Chandra HTML (0-1000)',
+      subtitle: 'Datalab Chandra OCR 2 <div data-bbox> layout',
+    ),
+    (
+      id: 'deepseek_ocr',
+      label: 'DeepSeek Grounding (0-999)',
+      subtitle: '<|ref|>/<|det|> markdown grounding tags',
+    ),
+    (
+      id: 'lighton_ocr',
+      label: 'LightOnOCR-2 (0-1000)',
+      subtitle: '![label](x1,y1,x2,y2) grounding tags',
+    ),
+    (
+      id: 'paddleocr_vl',
+      label: 'PaddleOCR-VL (0-1000)',
+      subtitle: '<|LOC_nnn|> tokens or structured JSON',
+    ),
+    (
+      id: 'glm_ocr',
+      label: 'GLM-OCR (0-1000)',
+      subtitle: 'layout_details / bbox_2d JSON output',
+    ),
+    (
+      id: 'dots_ocr',
+      label: 'dots.ocr (0-1000)',
+      subtitle: '[{bbox, category, text}] JSON layout',
+    ),
+    (
+      id: 'qwen_vl',
+      label: 'Qwen-VL JSON',
+      subtitle: 'Line-level bbox_2d JSON array',
+    ),
+    (
+      id: 'generic_json',
+      label: 'Generic Grounded JSON',
+      subtitle: 'Fallback for OpenAI / Gemini / Claude VLMs',
     ),
   ];
 
@@ -55,8 +131,8 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
     final colors = context.colors;
     final s = widget.settings;
 
-    // Prepare model selection items ensuring current model is always selectable
-    final currentModel = s.model.isNotEmpty ? s.model : 'allenai/olmocr-2-7b';
+    final currentModel =
+        s.model.isNotEmpty ? s.model : 'datalab-to/chandra-ocr-2';
     final hasCurrentInKnown = _knownModels.any((m) => m.id == currentModel);
 
     final modelItems = [
@@ -74,6 +150,11 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
         ),
       ),
     ];
+
+    final currentProfile =
+        (s.groundedProfile != null && s.groundedProfile!.isNotEmpty)
+            ? s.groundedProfile!
+            : 'auto';
 
     return AppCard(
       padding: AppCardPadding.sm,
@@ -146,20 +227,38 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
                   ),
                   const SizedBox(height: 10),
 
-                  // 2. Recall Boosters: Whitespace & Text Layer
-                  AppToggle(
-                    label: 'Whitespace Recall Booster',
-                    subtitle:
-                        'Recovers faint text-line candidates from whitespace gaps',
-                    value: s.whitespaceRecall,
-                    onChanged: (v) => widget.onSettingsChanged(
-                      s.copyWith(whitespaceRecall: v),
-                    ),
+                  // 2. Grounded VLM Protocol Profile
+                  AppSelect<String>(
+                    label: 'Grounded VLM Profile',
+                    value: currentProfile,
+                    items: _knownProfiles
+                        .map(
+                          (p) => AppSelectItem<String>(
+                            value: p.id,
+                            label: p.label,
+                            subtitle: p.subtitle,
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (profile) {
+                      if (profile == null || profile == 'auto') {
+                        widget.onSettingsChanged(
+                          s.copyWith(clearGroundedProfile: true),
+                        );
+                      } else {
+                        widget.onSettingsChanged(
+                          s.copyWith(groundedProfile: profile),
+                        );
+                      }
+                    },
                   ),
+                  const SizedBox(height: 10),
+
+                  // 3. PDF Text Layer Verification Toggle
                   AppToggle(
-                    label: 'PDF Text Layer Recall',
+                    label: 'PDF Text Layer Verification',
                     subtitle:
-                        'Extracts embedded digital text streams for layout fusion',
+                        'Cross-checks grounded VLM text against embedded digital PDF streams',
                     value: s.textLayerRecall,
                     onChanged: (v) => widget.onSettingsChanged(
                       s.copyWith(textLayerRecall: v),
@@ -167,136 +266,28 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
                   ),
                   const SizedBox(height: 10),
 
-                  // 3. Pipeline Mode Selector
-                  AppSelect<PipelineMode>(
-                    label: 'Pipeline Mode',
-                    value: s.pipelineMode,
+                  // 4. Spellcheck Selector
+                  AppSelect<SpellcheckMode>(
+                    label: 'Spellcheck',
+                    value: s.spellcheck,
                     items: const [
+                      AppSelectItem(value: SpellcheckMode.none, label: 'None'),
                       AppSelectItem(
-                        value: PipelineMode.hybrid,
-                        label: 'Hybrid (OCR + VLM)',
-                        subtitle:
-                            'Combines layout grounding with multimodal reasoning',
-                      ),
-                      AppSelectItem(
-                        value: PipelineMode.grounded,
-                        label: 'Grounded BBox',
-                        subtitle:
-                            'Fast bounding-box layout parsing without VLM pass',
-                      ),
+                          value: SpellcheckMode.enUS, label: 'English (US)'),
+                      AppSelectItem(value: SpellcheckMode.ar, label: 'Arabic'),
+                      AppSelectItem(value: SpellcheckMode.de, label: 'German'),
+                      AppSelectItem(value: SpellcheckMode.es, label: 'Spanish'),
+                      AppSelectItem(value: SpellcheckMode.fr, label: 'French'),
                     ],
                     onChanged: (mode) {
                       if (mode != null) {
-                        widget
-                            .onSettingsChanged(s.copyWith(pipelineMode: mode));
+                        widget.onSettingsChanged(s.copyWith(spellcheck: mode));
                       }
                     },
                   ),
                   const SizedBox(height: 10),
 
-                  // 4. Dense Mode & Spellcheck Grid
-                  Row(
-                    children: [
-                      Expanded(
-                        child: AppSelect<DenseMode>(
-                          label: 'Dense Mode',
-                          value: s.denseMode,
-                          items: const [
-                            AppSelectItem(value: DenseMode.auto, label: 'Auto'),
-                            AppSelectItem(value: DenseMode.on, label: 'On'),
-                            AppSelectItem(value: DenseMode.off, label: 'Off'),
-                          ],
-                          onChanged: (mode) {
-                            if (mode != null) {
-                              widget.onSettingsChanged(
-                                  s.copyWith(denseMode: mode));
-                            }
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: AppSelect<SpellcheckMode>(
-                          label: 'Spellcheck',
-                          value: s.spellcheck,
-                          items: const [
-                            AppSelectItem(
-                                value: SpellcheckMode.none, label: 'None'),
-                            AppSelectItem(
-                                value: SpellcheckMode.enUS,
-                                label: 'English (US)'),
-                            AppSelectItem(
-                                value: SpellcheckMode.ar, label: 'Arabic'),
-                            AppSelectItem(
-                                value: SpellcheckMode.de, label: 'German'),
-                            AppSelectItem(
-                                value: SpellcheckMode.es, label: 'Spanish'),
-                            AppSelectItem(
-                                value: SpellcheckMode.fr, label: 'French'),
-                          ],
-                          onChanged: (mode) {
-                            if (mode != null) {
-                              widget.onSettingsChanged(
-                                  s.copyWith(spellcheck: mode));
-                            }
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-
-                  // 5. Dense Threshold Slider
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              'Dense Switch Threshold',
-                              style: AppTypography.labelMedium(
-                                color: colors.textPrimary,
-                              ).copyWith(fontWeight: FontWeight.w600),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '${s.denseThreshold} boxes',
-                            style: AppTypography.codeSmall(
-                              color: colors.brand,
-                            ).copyWith(fontWeight: FontWeight.w600),
-                          ),
-                        ],
-                      ),
-                      SliderTheme(
-                        data: SliderThemeData(
-                          activeTrackColor: colors.brand,
-                          inactiveTrackColor: colors.card,
-                          thumbColor: colors.brand,
-                          overlayColor: colors.brand.withValues(alpha: 0.15),
-                          trackHeight: 3,
-                          thumbShape: const RoundSliderThumbShape(
-                              enabledThumbRadius: 6),
-                        ),
-                        child: Slider(
-                          value: s.denseThreshold.toDouble(),
-                          min: 50,
-                          max: 300,
-                          divisions: 25,
-                          onChanged: (val) {
-                            widget.onSettingsChanged(
-                                s.copyWith(denseThreshold: val.round()));
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-
-                  // 6. DPI Slider
+                  // 5. DPI Slider
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -346,7 +337,7 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
                   ),
                   const SizedBox(height: 8),
 
-                  // 7. Page Concurrency Slider
+                  // 6. Page Concurrency Slider
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -396,7 +387,7 @@ class _ExecutionOptionsSectionState extends State<ExecutionOptionsSection> {
                   ),
                   const SizedBox(height: 10),
 
-                  // 8. Async Background Queue Toggle
+                  // 7. Async Background Queue Toggle
                   AppToggle(
                     label: 'Background Queue (Async)',
                     value: s.useAsync,

@@ -648,11 +648,16 @@ class TestProcessorSystemPromptWiring:
         assert result == "corrected crop text"
 
     def test_prompt_versions_are_independent_constants(self) -> None:
-        """Same value today, independent names so future bumps don't collide."""
+        """Independent version constants per prompt surface (YYYY-MM-DD.vN)."""
+        import re
+
         from omniscribe.core.grounded import prompted
         from omniscribe.core.translate import nodes
 
-        assert prompted.GROUNDED_PROMPT_VERSION == PROMPT_VERSION
+        version_re = re.compile(r"^\d{4}-\d{2}-\d{2}\.v\d+$")
+        assert version_re.match(PROMPT_VERSION)
+        assert version_re.match(prompted.GROUNDED_PROMPT_VERSION)
+        assert version_re.match(nodes.TRANSLATION_PROMPT_VERSION)
         assert nodes.TRANSLATION_PROMPT_VERSION == PROMPT_VERSION
 
     async def test_dual_engine_crop_path_sends_dual_engine_system_message(self):

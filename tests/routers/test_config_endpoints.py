@@ -6,12 +6,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _isolate_env_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent /api/config tests from mutating the workspace .env file."""
+    monkeypatch.setattr(
+        "omniscribe.plugins.ocr.service.persist_env_key", lambda k, v: None
+    )
+
+
 def test_config_seed_shape(api_client: TestClient) -> None:
     response = api_client.get("/api/config")
     assert response.status_code == 200
     seeded = response.json()
-    assert seeded["pipeline_mode"] == "hybrid"
-    assert seeded["dense_mode"] == "auto"
+    assert seeded["pipeline_mode"] == "grounded"
+    assert "dense_mode" not in seeded
+    assert "grounded_profile" in seeded
     assert seeded["document_processors"] == []
     assert seeded["api_base"]
 
@@ -34,10 +43,10 @@ def test_config_ocr_aliases_share_the_store(api_client: TestClient) -> None:
     api_client.post("/api/config", json={"model": "aliased-model"})
     assert api_client.get("/api/config/ocr").json()["model"] == "aliased-model"
 
-    put = api_client.put("/api/config/ocr", json={"dense_mode": "always"})
+    put = api_client.put("/api/config/ocr", json={"grounded_profile": "glm_ocr"})
     assert put.status_code == 200
-    assert put.json()["dense_mode"] == "always"
-    assert api_client.get("/api/config").json()["dense_mode"] == "always"
+    assert put.json()["grounded_profile"] == "glm_ocr"
+    assert api_client.get("/api/config").json()["grounded_profile"] == "glm_ocr"
 
 
 def test_config_persistence_and_sync(
@@ -96,14 +105,14 @@ def test_config_persistence_and_sync(
         json={
             "concurrency": 5,
             "dpi": 300,
-            "dense_threshold": 120,
+            "grounded_profile": "chandra",
             "max_image_dim": 2048,
         },
     )
     assert resp4.status_code == 200
     assert persisted.get("OCR_CONCURRENCY") == "5"
     assert persisted.get("OCR_DPI") == "300"
-    assert persisted.get("OCR_DENSE_THRESHOLD") == "120"
+    assert persisted.get("OMNISCRIBE_GROUNDED_PROFILE") == "chandra"
     assert persisted.get("OCR_MAX_IMAGE_DIM") == "2048"
 
 

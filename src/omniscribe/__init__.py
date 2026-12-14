@@ -1,8 +1,9 @@
 """
-Local LLM PDF OCR - Package for OCR processing using local vision models.
+Local LLM PDF OCR - Package for OCR processing using grounded vision LLMs.
 
-Converts scanned PDFs into searchable documents using local vision LLMs
-for text extraction and Surya for layout detection.
+Converts scanned PDFs and images into searchable documents using local
+bbox-native vision-language models (Chandra OCR 2, PaddleOCR-VL, GLM-OCR,
+LightOnOCR-2, DeepSeek-OCR-2, dots.ocr, Qwen-VL).
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ __version__ = "0.3.0"
 _EXPORT_MODULES = {
     "PDFHandler": "omniscribe.core.pdf",
     "OCRProcessor": "omniscribe.core.ocr",
-    "HybridAligner": "omniscribe.core.aligner",
     "DocumentBlock": "omniscribe.core.document",
     "DocumentPage": "omniscribe.core.document",
     "DocumentResult": "omniscribe.core.document",
@@ -87,7 +87,6 @@ __all__ = [
     "GroundedBlock",
     "GroundedOCRBackend",
     "GroundedResponse",
-    "HybridAligner",
     "LocalPagePreprocessor",
     "OCRPipeline",
     "OCRProcessor",

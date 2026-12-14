@@ -539,15 +539,16 @@ class OCRServiceImpl:
 
     def _snapshot_options(self, options: OCRRequest) -> OCRRequest:
         """Freeze effective processing limits before a job waits in the queue."""
-        keys = ("dpi", "concurrency", "dense_threshold", "max_image_dim")
-        return options.model_copy(
-            update={
-                key: getattr(options, key)
-                if getattr(options, key) is not None
-                else getattr(self._settings, f"ocr_{key}")
-                for key in keys
-            }
-        )
+        keys = ("dpi", "concurrency", "max_image_dim")
+        updates: dict[str, Any] = {
+            key: getattr(options, key)
+            if getattr(options, key) is not None
+            else getattr(self._settings, f"ocr_{key}")
+            for key in keys
+        }
+        if options.grounded_profile is None and self._settings.grounded_profile:
+            updates["grounded_profile"] = self._settings.grounded_profile
+        return options.model_copy(update=updates)
 
     async def run_job(self, payload: Any) -> JobOutcome:
         """The JobRunner the queue worker injects at claim time."""
@@ -1306,17 +1307,28 @@ class OCRServiceImpl:
                         "bad_request",
                         f"Invalid api_base URL (SSRF blocked: {check.reason})",
                     )
-        numeric_keys = ("dpi", "concurrency", "dense_threshold", "max_image_dim")
-        numeric_updates = {
-            key: updates[key] for key in numeric_keys if updates.get(key) is not None
+        numeric_keys = ("dpi", "concurrency", "max_image_dim")
+        validated_fields = (
+            "dpi",
+            "concurrency",
+            "max_image_dim",
+            "pipeline_mode",
+            "grounded_profile",
+        )
+        to_validate = {
+            key: updates[key]
+            for key in validated_fields
+            if key in updates and updates[key] is not None
         }
         # Validate the entire update before mutating config or persisting any key.
-        validated = OCRRequest.model_validate(numeric_updates)
+        validated = OCRRequest.model_validate(to_validate)
         normalized = dict(updates)
-        normalized.update({key: getattr(validated, key) for key in numeric_updates})
+        normalized.update({key: getattr(validated, key) for key in to_validate})
         changed_keys: set[str] = set()
         for key, value in normalized.items():
-            if value is None or key not in self._config:
+            if key not in self._config:
+                continue
+            if value is None and key != "grounded_profile":
                 continue
             if key == "api_key" and value == "******":
                 continue
@@ -1338,6 +1350,15 @@ class OCRServiceImpl:
         if "model" in changed_keys:
             self._settings.llm_model = str(self._config["model"])
             persist_env_key("LLM_MODEL", self._settings.llm_model)
+        if "grounded_profile" in changed_keys:
+            profile_val = self._config["grounded_profile"]
+            self._settings.grounded_profile = (
+                str(profile_val) if profile_val is not None else None
+            )
+            persist_env_key(
+                "OMNISCRIBE_GROUNDED_PROFILE",
+                self._settings.grounded_profile or "",
+            )
         for key in numeric_keys:
             if key in changed_keys:
                 setattr(self._settings, f"ocr_{key}", self._config[key])

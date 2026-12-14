@@ -74,8 +74,9 @@ class TranslateError(PluginError):
 def build_translation_prompt(text: str, target_language: str) -> str:
     """Verbatim re-home from ``api/services/ai.py`` (44ef123^)."""
     safe_text = sanitize_prompt_input(text)
+    safe_lang = sanitize_prompt_input(target_language)
     return (
-        f"Translate the following document text into {target_language}. "
+        f"Translate the following document text into {safe_lang}. "
         f"Maintain all markdown formatting, headings, lists, tables, and mathematical formulas exactly. "
         f"Do not add any introductory or concluding comments, explanations, or meta-commentary. "
         f"Only output the direct translation.\n\n"

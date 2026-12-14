@@ -15,9 +15,19 @@ exactly once regardless of which iteration encounters it first.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-__all__ = ["TableDedup"]
+__all__ = ["TableDedup", "sanitize_xml_text"]
+
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def sanitize_xml_text(text: str | None) -> str:
+    """Strip control characters disallowed in XML 1.0 (preserving tab/LF/CR)."""
+    if not text:
+        return ""
+    return _XML_INVALID_RE.sub("", text)
 
 
 class TableDedup:

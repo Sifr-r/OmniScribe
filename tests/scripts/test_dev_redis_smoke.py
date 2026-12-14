@@ -96,6 +96,30 @@ def test_http_auth_and_artifact_tokens_are_not_forwarded_on_redirect(
     ]
 
 
+def test_loopback_requests_bypass_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            assert smoke._request_json(base, "/health") == {"status": "ok"}
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
 def _args(**overrides: object) -> argparse.Namespace:
     values: dict[str, object] = {
         "base": "http://127.0.0.1:8000",

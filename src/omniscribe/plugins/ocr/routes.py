@@ -519,12 +519,111 @@ async def handle_get_page_preview(
     return Response(content=png_bytes, media_type="image/png")
 
 
-async def handle_get_document_page_preview(  # noqa: C901
+_PREVIEW_FORMATS = frozenset({"pdf", "png", "jpeg", "webp", "avif", "tiff", "bmp"})
+
+
+async def _stream_preview_upload(
+    upload: Any, max_upload_mb: int
+) -> tuple[Path, str, str]:
+    """Stream a preview upload to a temp file, enforcing size cap and format."""
+    cap = max(1, max_upload_mb) * 1024 * 1024
+    temp_dir = tempfile.gettempdir()
+    temp_fd, temp_raw_path = tempfile.mkstemp(
+        prefix="omniscribe_preview_", dir=temp_dir
+    )
+    temp_file = Path(temp_raw_path)
+    hasher = hashlib.sha256()
+    total_read = 0
+    first_chunk = b""
+
+    try:
+        with open(temp_fd, "wb") as f:
+            chunk_size = 64 * 1024
+            while True:
+                chunk = await upload.read(chunk_size)
+                if not chunk:
+                    break
+                if not first_chunk:
+                    first_chunk = chunk
+                total_read += len(chunk)
+                if total_read > cap:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"upload exceeds {max_upload_mb} MB limit",
+                    )
+                hasher.update(chunk)
+                f.write(chunk)
+    except Exception:
+        _cleanup_preview_file(temp_file)
+        raise
+
+    if total_read == 0:
+        _cleanup_preview_file(temp_file)
+        raise HTTPException(status_code=400, detail="uploaded file is empty")
+
+    sniffed = _sniff_format(first_chunk[:12])
+    if sniffed not in _PREVIEW_FORMATS:
+        _cleanup_preview_file(temp_file)
+        raise HTTPException(
+            status_code=415,
+            detail=(
+                f"unsupported preview format; allowed: {_SUPPORTED_UPLOAD_FORMATS}."
+            ),
+        )
+
+    return temp_file, hasher.hexdigest()[:16], sniffed
+
+
+def _parse_preview_int(form: Any, key: str, default: int) -> int:
+    raw = form.get(key)
+    if raw is None:
+        return default
+    try:
+        return int(str(raw))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"{key} must be an integer"
+        ) from exc
+
+
+def _render_preview_page_sync(
+    file_path: Path, filetype: str, page: int, dpi: int
+) -> tuple[bytes, int, float, float]:
+    import pymupdf as fitz
+
+    from omniscribe.core.pdf.rasterizer import _calculate_safe_dpi
+
+    try:
+        doc = fitz.open(str(file_path), filetype=filetype)  # type: ignore[no-untyped-call]
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Cannot open document: {e}") from e
+    try:
+        total_pages = doc.page_count
+        if page >= total_pages:
+            raise HTTPException(
+                status_code=404,
+                detail=f"page index {page} out of range ({total_pages} total)",
+            )
+        p = doc[page]
+        rect = p.rect
+        safe_dpi = _calculate_safe_dpi(rect.width, rect.height, dpi)
+        pix = p.get_pixmap(dpi=safe_dpi, alpha=False)
+        png = bytes(pix.tobytes("png"))  # type: ignore[no-untyped-call]
+        return png, total_pages, float(rect.width), float(rect.height)
+    finally:
+        doc.close()  # type: ignore[no-untyped-call]
+
+
+async def handle_get_document_page_preview(
     request: Request,
     page: int = 0,
     dpi: int = 150,
+    *,
+    max_upload_mb: int | None = None,
 ) -> Response:
     """Render any page of an uploaded document as PNG bytes with disk-backed cache."""
+    from omniscribe.config import load_settings
+
     form = await request.form()
     req_doc_id = (
         form.get("doc_id")
@@ -535,6 +634,7 @@ async def handle_get_document_page_preview(  # noqa: C901
 
     file_path: Path | None = None
     filetype: str = "pdf"
+    owns_temp_file = False
 
     if doc_id and doc_id in _preview_doc_cache:
         cached_path, cached_type, _ = _preview_doc_cache[doc_id]
@@ -558,95 +658,39 @@ async def handle_get_document_page_preview(  # noqa: C901
                 detail="file multipart field required",
             )
 
-        filename = getattr(upload, "filename", "") or "document.pdf"
-        suffix = Path(filename).suffix.lower()
-
-        # Stream directly to temporary file on disk to avoid keeping uploads in RAM
-        temp_dir = tempfile.gettempdir()
-        temp_fd, temp_raw_path = tempfile.mkstemp(
-            prefix="omniscribe_preview_", dir=temp_dir
+        effective_max_mb = (
+            max_upload_mb
+            if max_upload_mb is not None
+            else load_settings().max_upload_mb
         )
-        temp_file = Path(temp_raw_path)
-        hasher = hashlib.sha256()
-        total_read = 0
-        first_chunk = b""
-
-        try:
-            with open(temp_fd, "wb") as f:
-                chunk_size = 64 * 1024
-                while True:
-                    chunk = await upload.read(chunk_size)
-                    if not chunk:
-                        break
-                    if not first_chunk:
-                        first_chunk = chunk
-                    hasher.update(chunk)
-                    f.write(chunk)
-                    total_read += len(chunk)
-        except Exception:
-            _cleanup_preview_file(temp_file)
-            raise
-
-        if total_read == 0:
-            _cleanup_preview_file(temp_file)
-            raise HTTPException(
-                status_code=400,
-                detail="uploaded file is empty",
-            )
-
-        doc_id = hasher.hexdigest()[:16]
-        is_pdf = suffix == ".pdf" or first_chunk.startswith(b"%PDF")
-        filetype = "pdf" if is_pdf else (suffix.lstrip(".") or "png")
-
+        temp_file, doc_id, filetype = await _stream_preview_upload(
+            upload, effective_max_mb
+        )
         if doc_id in _preview_doc_cache and _preview_doc_cache[doc_id][0].exists():
             _cleanup_preview_file(temp_file)
             file_path, filetype, _ = _preview_doc_cache[doc_id]
             _preview_doc_cache[doc_id] = (file_path, filetype, time.time())
         else:
-            _evict_preview_cache()
             file_path = temp_file
-            _preview_doc_cache[doc_id] = (file_path, filetype, time.time())
+            owns_temp_file = True
 
-    form_page = form.get("page")
-    if form_page is not None:
-        try:
-            page = int(str(form_page))
-        except ValueError:
-            raise HTTPException(status_code=400, detail="page must be an integer")
-    if page < 0:
-        raise HTTPException(status_code=400, detail="page must be >= 0")
+    try:
+        page = _parse_preview_int(form, "page", page)
+        if page < 0:
+            raise HTTPException(status_code=400, detail="page must be >= 0")
+        dpi = max(50, min(300, _parse_preview_int(form, "dpi", dpi)))
+        png_bytes, total_pages, w, h = await asyncio.to_thread(
+            _render_preview_page_sync, file_path, filetype, page, dpi
+        )
+    except Exception:
+        if owns_temp_file and file_path is not None:
+            _cleanup_preview_file(file_path)
+        raise
 
-    form_dpi = form.get("dpi")
-    if form_dpi is not None:
-        try:
-            dpi = int(str(form_dpi))
-        except ValueError:
-            raise HTTPException(status_code=400, detail="dpi must be an integer")
-    dpi = max(50, min(300, dpi))
+    if owns_temp_file and file_path is not None and doc_id is not None:
+        _evict_preview_cache()
+        _preview_doc_cache[doc_id] = (file_path, filetype, time.time())
 
-    def _render_page() -> tuple[bytes, int, float, float]:
-        import pymupdf as fitz
-
-        try:
-            doc = fitz.open(str(file_path), filetype=filetype)  # type: ignore[no-untyped-call]
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Cannot open document: {e}")
-        try:
-            total_pages = doc.page_count
-            if page >= total_pages:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"page index {page} out of range ({total_pages} total)",
-                )
-            p = doc[page]
-            rect = p.rect
-            pix = p.get_pixmap(dpi=dpi, alpha=False)
-            png = bytes(pix.tobytes("png"))  # type: ignore[no-untyped-call]
-            return png, total_pages, float(rect.width), float(rect.height)
-        finally:
-            doc.close()  # type: ignore[no-untyped-call]
-
-    png_bytes, total_pages, w, h = await asyncio.to_thread(_render_page)
     return Response(
         content=png_bytes,
         media_type="image/png",
@@ -808,7 +852,9 @@ def build_ocr_router(service: OCRServiceImpl) -> APIRouter:
         Used by the workstation viewport to instantly display the page
         raster when a document is opened before or after processing.
         """
-        return await handle_get_document_page_preview(request, page, dpi)
+        return await handle_get_document_page_preview(
+            request, page, dpi, max_upload_mb=service.max_upload_mb
+        )
 
     @router.post("/api/jobs/{job_id}/cancel")
     async def cancel_job(job_id: str) -> dict[str, Any]:
@@ -825,6 +871,25 @@ def build_ocr_router(service: OCRServiceImpl) -> APIRouter:
         updates: dict[str, Any] = Body(default_factory=dict),
     ) -> dict[str, Any]:
         return await handle_update_config(updates, service)
+
+    @router.get("/api/ocr/profiles")
+    async def list_grounded_profiles() -> dict[str, list[dict[str, Any]]]:
+        """Return the catalog of supported grounded VLM OCR profiles."""
+        from omniscribe.core.grounded.profiles import GROUNDED_MODEL_PROFILES
+
+        return {
+            "profiles": [
+                {
+                    "name": p.name,
+                    "display_name": p.display_name,
+                    "parser_format": p.parser_format,
+                    "coordinate_space": p.coordinate_space,
+                    "recommended_models": list(p.recommended_models),
+                    "description": p.description,
+                }
+                for p in GROUNDED_MODEL_PROFILES
+            ]
+        }
 
     @router.get("/api/process/preflight", response_model=None)
     @router.post("/api/process/preflight", response_model=None)

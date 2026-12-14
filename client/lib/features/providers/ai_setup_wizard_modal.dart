@@ -21,8 +21,8 @@ enum WizardStep {
 }
 
 enum OfflineEngineType {
-  lmstudio('LM Studio', 'http://localhost:1234/v1', 'allenai/olmocr-2-7b'),
-  ollama('Ollama', 'http://localhost:11434', 'qwen2.5-vl:7b');
+  lmstudio('LM Studio', 'http://localhost:1234/v1', 'datalab-to/chandra-ocr-2'),
+  ollama('Ollama', 'http://localhost:11434', 'glm-ocr');
 
   const OfflineEngineType(
       this.displayName, this.defaultBaseUrl, this.defaultModel);

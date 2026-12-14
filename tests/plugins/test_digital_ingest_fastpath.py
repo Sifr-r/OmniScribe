@@ -29,26 +29,17 @@ from omniscribe.plugins.ocr.plugin import OCRPlugin
 
 
 @pytest.fixture(autouse=True)
-def forbid_vlm_and_surya_engines(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CRITICAL: Raise if HybridEngine or GroundedEngine is invoked.
+def forbid_vlm_engines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CRITICAL: Raise if GroundedEngine is invoked.
 
-    Digital-document fast path must completely bypass Surya and VLM inference.
+    Digital-document fast path must completely bypass VLM inference.
     """
-
-    def forbidden_hybrid(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError(
-            "HybridEngine.execute was invoked! Digital documents must use reader fast path."
-        )
 
     def forbidden_grounded(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError(
             "GroundedEngine.execute was invoked! Digital documents must use reader fast path."
         )
 
-    monkeypatch.setattr(
-        "omniscribe.core.workflows.hybrid.HybridEngine.execute",
-        forbidden_hybrid,
-    )
     monkeypatch.setattr(
         "omniscribe.core.workflows.grounded.GroundedEngine.execute",
         forbidden_grounded,
@@ -297,3 +288,39 @@ def test_docx_in_to_docx_out_parity() -> None:
     assert "Subheading Level 2" in exported_para_texts
     assert "Header A" in exported_table_texts
     assert "Data 1" in exported_table_texts
+
+
+def test_docx_reader_escapes_table_pipes_and_pdf_renderer_clamps_dims() -> None:
+    from omniscribe.core.document import DocumentBlock, DocumentPage, DocumentResult
+    from omniscribe.core.readers.docx_reader import _format_markdown_table
+    from omniscribe.core.readers.pdf_renderer import render_pdf_from_document_result
+
+    md_table = _format_markdown_table([["Col | 1", "Col 2"], ["A | B", "C\nD"]])
+    assert r"Col \| 1" in md_table
+    assert r"A \| B" in md_table
+    assert "C D" in md_table
+
+    tiny_doc = DocumentResult(
+        pages=[
+            DocumentPage(
+                page_index=0,
+                width=10,
+                height=10,
+                blocks=[
+                    DocumentBlock(
+                        bbox=(0.0, 0.0, 1.0, 1.0),
+                        text="Hello world across a reasonable sentence.",
+                    )
+                ],
+            )
+        ]
+    )
+    pdf_bytes = render_pdf_from_document_result(tiny_doc)
+    pdf_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        assert len(pdf_doc) == 1
+        assert pdf_doc[0].rect.width >= 200.0
+        assert pdf_doc[0].rect.height >= 200.0
+        assert "Hello world" in pdf_doc[0].get_text()
+    finally:
+        pdf_doc.close()

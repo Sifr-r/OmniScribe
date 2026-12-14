@@ -48,18 +48,11 @@ jobs:
       - name: Sync deps (web + async-translation extras)
         run: uv sync --extra web --extra async-translation
 
-      - name: Cache HF Hub snapshot
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/huggingface
-          key: hf-surya-${{ matrix.python }}
-          restore-keys: |
-            hf-surya-
-
       - name: Run slow tests
         # One retry absorbs rare slow-tier flakes; the merge gate stays strict.
-        run: uv run pytest -m slow --no-header -v --reruns 1 --reruns-delay 2
+        # Allow exit code 5 (no slow tests collected) now that Surya is retired.
+        run: |
+          uv run pytest -m slow --no-header -v --reruns 1 --reruns-delay 2 || test $? -eq 5
 
       - name: Upload results on failure
         if: failure()

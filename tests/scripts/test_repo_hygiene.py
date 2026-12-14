@@ -165,10 +165,9 @@ def test_precommit_mypy_runs_in_the_project_environment():
 
 
 def test_pyproject_has_no_duplicate_deps_across_extras():
-    """A package pinned in the base deps must not be re-declared in an
-    extra (audit backlog: duplicated declarations drifted across
-    extras). torch / torchvision must also carry an upper major bound
-    so an upstream major can't silently break surya.
+    """A package pinned in the base deps must not be re-declared in an extra.
+    Surya / torch / torchvision must stay out of base dependencies, and optional
+    torch extras must carry an upper major bound.
     """
     project = tomllib.loads((ROOT / "pyproject.toml").read_bytes().decode("utf-8"))[
         "project"
@@ -178,6 +177,11 @@ def test_pyproject_has_no_duplicate_deps_across_extras():
         return re.split(r"[<>=!~\[;\s]", dep, maxsplit=1)[0].lower()
 
     base = {_name(dep) for dep in project["dependencies"]}
+    for forbidden in ("surya-ocr", "torch", "torchvision"):
+        assert forbidden not in base, (
+            f"{forbidden!r} must not be a base dependency (grounded-only core)"
+        )
+
     # Deliberate repeats that document a feature surface and are pinned
     # by another contract test (test_optional_extras_split_chromadb_into_memory).
     allowed_overlaps = {("memory", "chromadb")}
@@ -189,10 +193,12 @@ def test_pyproject_has_no_duplicate_deps_across_extras():
             f"{sorted(overlap)} — remove the duplicate from the extra"
         )
 
-    by_name = {_name(dep): dep for dep in project["dependencies"]}
-    for pkg in ("torch", "torchvision"):
-        assert "<" in by_name[pkg], (
-            f"{pkg} must carry an upper major bound ({by_name[pkg]!r})"
+    for extra_name in ("trocr", "nllb"):
+        extra_by_name = {
+            _name(dep): dep for dep in project["optional-dependencies"][extra_name]
+        }
+        assert "<" in extra_by_name["torch"], (
+            f"torch in [{extra_name}] must carry an upper major bound ({extra_by_name['torch']!r})"
         )
 
 
@@ -203,10 +209,6 @@ def test_nightly_workflow_targets_slow_tests_with_hf_cache():
     # duplicate of the fast tier.
     assert re.search(r"pytest[^\n]*-m slow", workflow), (
         "nightly workflow must run `pytest -m slow`"
-    )
-
-    assert "huggingface" in workflow, (
-        "nightly workflow should cache the HF Hub snapshot for Surya"
     )
     assert "schedule:" in workflow, "nightly workflow must be cron-triggered"
     assert "workflow_dispatch" in workflow, (

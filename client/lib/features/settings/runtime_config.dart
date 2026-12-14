@@ -8,15 +8,10 @@ class ConfigUpdate {
     this.model,
     this.concurrency,
     this.dpi,
-    this.denseMode,
-    this.denseThreshold,
     this.maxImageDim,
-    this.refine,
     this.verifyModel,
     this.pipelineMode,
-    this.selfCorrection,
-    this.binarize,
-    this.dualEngine,
+    this.groundedProfile,
     this.spellcheck,
     this.crossPage,
     this.preprocessPages,
@@ -25,7 +20,6 @@ class ConfigUpdate {
     this.denoise,
     this.normalizeContrast,
     this.cropCleanup,
-    this.qualityRouting,
     this.handwritingHint,
     this.confidenceThreshold,
     this.documentProcessors,
@@ -53,15 +47,10 @@ class ConfigUpdate {
   final String? model;
   final int? concurrency;
   final int? dpi;
-  final DenseMode? denseMode;
-  final int? denseThreshold;
   final int? maxImageDim;
-  final bool? refine;
   final bool? verifyModel;
   final PipelineMode? pipelineMode;
-  final bool? selfCorrection;
-  final bool? binarize;
-  final bool? dualEngine;
+  final String? groundedProfile;
   final SpellcheckMode? spellcheck;
   final bool? crossPage;
   final bool? preprocessPages;
@@ -70,7 +59,6 @@ class ConfigUpdate {
   final bool? denoise;
   final bool? normalizeContrast;
   final bool? cropCleanup;
-  final bool? qualityRouting;
   final bool? handwritingHint;
   final double? confidenceThreshold;
   final List<DocumentProcessorName>? documentProcessors;
@@ -107,19 +95,12 @@ class ConfigUpdate {
       model: json['model']?.toString(),
       concurrency: (json['concurrency'] as num?)?.toInt(),
       dpi: (json['dpi'] as num?)?.toInt(),
-      denseMode: json['dense_mode'] != null
-          ? DenseMode.fromString(json['dense_mode'].toString())
-          : null,
-      denseThreshold: (json['dense_threshold'] as num?)?.toInt(),
       maxImageDim: (json['max_image_dim'] as num?)?.toInt(),
-      refine: json['refine'] as bool?,
       verifyModel: json['verify_model'] as bool?,
       pipelineMode: json['pipeline_mode'] != null
           ? PipelineMode.fromString(json['pipeline_mode'].toString())
           : null,
-      selfCorrection: json['self_correction'] as bool?,
-      binarize: json['binarize'] as bool?,
-      dualEngine: json['dual_engine'] as bool?,
+      groundedProfile: json['grounded_profile']?.toString(),
       spellcheck: json['spellcheck'] != null
           ? SpellcheckMode.fromString(json['spellcheck'].toString())
           : null,
@@ -130,7 +111,6 @@ class ConfigUpdate {
       denoise: json['denoise'] as bool?,
       normalizeContrast: json['normalize_contrast'] as bool?,
       cropCleanup: json['crop_cleanup'] as bool?,
-      qualityRouting: json['quality_routing'] as bool?,
       handwritingHint: json['handwriting_hint'] as bool?,
       confidenceThreshold: (json['confidence_threshold'] as num?)?.toDouble(),
       documentProcessors: procs,
@@ -166,15 +146,10 @@ class ConfigUpdate {
     addIfNonNull('model', model);
     addIfNonNull('concurrency', concurrency);
     addIfNonNull('dpi', dpi);
-    addIfNonNull('dense_mode', denseMode?.value);
-    addIfNonNull('dense_threshold', denseThreshold);
     addIfNonNull('max_image_dim', maxImageDim);
-    addIfNonNull('refine', refine);
     addIfNonNull('verify_model', verifyModel);
     addIfNonNull('pipeline_mode', pipelineMode?.value);
-    addIfNonNull('self_correction', selfCorrection);
-    addIfNonNull('binarize', binarize);
-    addIfNonNull('dual_engine', dualEngine);
+    addIfNonNull('grounded_profile', groundedProfile);
     addIfNonNull('spellcheck', spellcheck?.value);
     addIfNonNull('cross_page', crossPage);
     addIfNonNull('preprocess_pages', preprocessPages);
@@ -183,7 +158,6 @@ class ConfigUpdate {
     addIfNonNull('denoise', denoise);
     addIfNonNull('normalize_contrast', normalizeContrast);
     addIfNonNull('crop_cleanup', cropCleanup);
-    addIfNonNull('quality_routing', qualityRouting);
     addIfNonNull('handwriting_hint', handwritingHint);
     addIfNonNull('confidence_threshold', confidenceThreshold);
     if (documentProcessors != null) {
@@ -219,15 +193,10 @@ class RuntimeConfig {
     required this.model,
     required this.concurrency,
     required this.dpi,
-    required this.denseMode,
-    required this.denseThreshold,
     required this.maxImageDim,
-    required this.refine,
     required this.verifyModel,
     required this.pipelineMode,
-    required this.selfCorrection,
-    required this.binarize,
-    required this.dualEngine,
+    this.groundedProfile,
     required this.spellcheck,
     required this.crossPage,
     required this.preprocessPages,
@@ -236,7 +205,6 @@ class RuntimeConfig {
     required this.denoise,
     required this.normalizeContrast,
     required this.cropCleanup,
-    required this.qualityRouting,
     required this.documentProcessors,
     this.useAsync,
     this.ocrModel,
@@ -265,15 +233,10 @@ class RuntimeConfig {
   final String model;
   final int concurrency;
   final int dpi;
-  final String denseMode;
-  final int denseThreshold;
   final int maxImageDim;
-  final bool refine;
   final bool verifyModel;
   final String pipelineMode;
-  final bool selfCorrection;
-  final bool binarize;
-  final bool dualEngine;
+  final String? groundedProfile;
   final String spellcheck;
   final bool crossPage;
   final bool preprocessPages;
@@ -282,7 +245,6 @@ class RuntimeConfig {
   final bool denoise;
   final bool normalizeContrast;
   final bool cropCleanup;
-  final bool qualityRouting;
   final List<String> documentProcessors;
   final bool? useAsync;
   final String? ocrModel;
@@ -327,15 +289,10 @@ class RuntimeConfig {
       model: json['model']?.toString() ?? '',
       concurrency: (json['concurrency'] as num?)?.toInt() ?? 3,
       dpi: (json['dpi'] as num?)?.toInt() ?? 192,
-      denseMode: json['dense_mode']?.toString() ?? 'auto',
-      denseThreshold: (json['dense_threshold'] as num?)?.toInt() ?? 150,
       maxImageDim: (json['max_image_dim'] as num?)?.toInt() ?? 1024,
-      refine: json['refine'] as bool? ?? true,
       verifyModel: json['verify_model'] as bool? ?? true,
-      pipelineMode: json['pipeline_mode']?.toString() ?? 'hybrid',
-      selfCorrection: json['self_correction'] as bool? ?? false,
-      binarize: json['binarize'] as bool? ?? false,
-      dualEngine: json['dual_engine'] as bool? ?? false,
+      pipelineMode: json['pipeline_mode']?.toString() ?? 'grounded',
+      groundedProfile: json['grounded_profile']?.toString(),
       spellcheck: json['spellcheck']?.toString() ?? 'none',
       crossPage: json['cross_page'] as bool? ?? false,
       preprocessPages: json['preprocess_pages'] as bool? ?? false,
@@ -344,7 +301,6 @@ class RuntimeConfig {
       denoise: json['denoise'] as bool? ?? false,
       normalizeContrast: json['normalize_contrast'] as bool? ?? false,
       cropCleanup: json['crop_cleanup'] as bool? ?? false,
-      qualityRouting: json['quality_routing'] as bool? ?? false,
       documentProcessors: procs,
       useAsync: json['use_async'] as bool?,
       ocrModel: json['ocr_model']?.toString(),
@@ -377,15 +333,10 @@ class RuntimeConfig {
       'model': model,
       'concurrency': concurrency,
       'dpi': dpi,
-      'dense_mode': denseMode,
-      'dense_threshold': denseThreshold,
       'max_image_dim': maxImageDim,
-      'refine': refine,
       'verify_model': verifyModel,
       'pipeline_mode': pipelineMode,
-      'self_correction': selfCorrection,
-      'binarize': binarize,
-      'dual_engine': dualEngine,
+      if (groundedProfile != null) 'grounded_profile': groundedProfile,
       'spellcheck': spellcheck,
       'cross_page': crossPage,
       'preprocess_pages': preprocessPages,
@@ -394,7 +345,6 @@ class RuntimeConfig {
       'denoise': denoise,
       'normalize_contrast': normalizeContrast,
       'crop_cleanup': cropCleanup,
-      'quality_routing': qualityRouting,
       'document_processors': documentProcessors,
       'use_async': useAsync,
       'ocr_model': ocrModel,

@@ -136,10 +136,7 @@ void main() {
 
     test('Applies Standard preset parameters correctly', () {
       final s = SmartPreset.standard.applyToSettings(baseSettings);
-      expect(s.pipelineMode, PipelineMode.hybrid);
-      expect(s.denseMode, DenseMode.auto);
-      expect(s.denseThreshold, 150);
-      expect(s.refine, isTrue);
+      expect(s.pipelineMode, PipelineMode.grounded);
       expect(s.documentProcessors, [
         DocumentProcessorName.readingOrder,
         DocumentProcessorName.structureAnalysis,
@@ -147,9 +144,6 @@ void main() {
       expect(s.qualityLoopEnabled, isTrue);
       expect(s.qualityTarget, 0.85);
       expect(s.preprocessPages, isFalse);
-      expect(s.selfCorrection, isFalse);
-      expect(s.binarize, isFalse);
-      expect(s.dualEngine, isFalse);
       expect(s.deskew, isFalse);
       expect(s.denoise, isFalse);
       expect(s.normalizeContrast, isFalse);
@@ -159,10 +153,7 @@ void main() {
 
     test('Applies Receipt preset parameters correctly', () {
       final s = SmartPreset.receipt.applyToSettings(baseSettings);
-      expect(s.pipelineMode, PipelineMode.hybrid);
-      expect(s.denseMode, DenseMode.on);
-      expect(s.denseThreshold, 50);
-      expect(s.refine, isTrue);
+      expect(s.pipelineMode, PipelineMode.grounded);
       expect(s.normalizeContrast, isTrue);
       expect(s.deskew, isTrue);
       expect(s.documentProcessors, [
@@ -179,12 +170,7 @@ void main() {
 
     test('Applies Handwriting preset parameters correctly', () {
       final s = SmartPreset.handwriting.applyToSettings(baseSettings);
-      expect(s.pipelineMode, PipelineMode.hybrid);
-      expect(s.denseMode, DenseMode.on);
-      expect(s.denseThreshold, 80);
-      expect(s.refine, isTrue);
-      expect(s.selfCorrection, isTrue);
-      expect(s.binarize, isTrue);
+      expect(s.pipelineMode, PipelineMode.grounded);
       expect(s.normalizeContrast, isTrue);
       expect(s.documentProcessors, [
         DocumentProcessorName.readingOrder,
@@ -198,9 +184,7 @@ void main() {
 
     test('Applies Historical preset parameters correctly', () {
       final s = SmartPreset.historical.applyToSettings(baseSettings);
-      expect(s.pipelineMode, PipelineMode.hybrid);
-      expect(s.denseMode, DenseMode.auto);
-      expect(s.refine, isTrue);
+      expect(s.pipelineMode, PipelineMode.grounded);
       expect(s.deskew, isTrue);
       expect(s.denoise, isTrue);
       expect(s.normalizeContrast, isTrue);
@@ -219,25 +203,16 @@ void main() {
     test('Applies Fast preset parameters correctly', () {
       final s = SmartPreset.fast.applyToSettings(baseSettings);
       expect(s.pipelineMode, PipelineMode.grounded);
-      expect(s.denseMode, DenseMode.off);
-      expect(s.refine, isFalse);
       expect(s.qualityLoopEnabled, isFalse);
       expect(s.documentProcessors, [
         DocumentProcessorName.readingOrder,
       ]);
       expect(s.preprocessPages, isFalse);
-      expect(s.selfCorrection, isFalse);
-      expect(s.binarize, isFalse);
-      expect(s.dualEngine, isFalse);
     });
 
     test('Applies Deep preset parameters correctly', () {
       final s = SmartPreset.deep.applyToSettings(baseSettings);
-      expect(s.pipelineMode, PipelineMode.hybrid);
-      expect(s.denseMode, DenseMode.auto);
-      expect(s.refine, isTrue);
-      expect(s.selfCorrection, isTrue);
-      expect(s.dualEngine, isTrue);
+      expect(s.pipelineMode, PipelineMode.grounded);
       expect(s.normalizeContrast, isTrue);
       expect(s.deskew, isTrue);
       expect(s.documentProcessors, [

@@ -37,65 +37,44 @@ from omniscribe.config import RuntimeSettings
 #: 3. ``model``: Target VLM model identifier loaded on the inference server.
 #: 4. ``concurrency``: Number of PDF pages rasterized and processed concurrently.
 #: 5. ``dpi``: Target rasterization resolution (DPI) for PDF rendering.
-#: 6. ``dense_mode``: Handling strategy for dense pages ('auto', 'always', 'never').
-#: 7. ``dense_threshold``: Bounding-box threshold above which dense mode activates.
-#: 8. ``max_image_dim``: Maximum pixel dimension for page images fed to the VLM.
-#: 9. ``refine``: Re-align sparse OCR text back to bounding boxes using dynamic programming.
-#: 10. ``verify_model``: Pre-flight check verifying the requested model is loaded on the VLM server.
-#: 11. ``pipeline_mode``: OCR execution pipeline ('hybrid' with Surya or bbox-native 'grounded').
-#: 12. ``self_correction``: Automatic re-prompting pass for low-confidence OCR pages.
-#: 13. ``binarize``: Binarize scanned document images to enhance high-contrast text.
-#: 14. ``dual_engine``: Execute both hybrid and grounded engines in parallel and merge outputs.
-#: 15. ``spellcheck``: Post-OCR dictionary spellcheck mode ('none', 'auto', or ISO language code).
-#: 16. ``cross_page``: Multi-page cross-page text alignment and paragraph flow reconciliation.
-#: 17. ``preprocess_pages``: Master toggle for page preprocessing transforms before OCR.
-#: 18. ``orientation_detection``: Automatic detection and correction of 90/180/270 degree rotation.
-#: 19. ``deskew``: Image deskewing to straighten tilted or rotated scans.
-#: 20. ``denoise``: Noise reduction filtering to eliminate scan artifacts.
-#: 21. ``normalize_contrast``: Dynamic contrast adjustment for low-contrast or faded documents.
-#: 22. ``crop_cleanup``: Margin cropping and border artifact cleanup.
-#: 23. ``quality_routing``: Route pages based on image quality analysis.
-#: 24. ``document_processors``: Enabled post-OCR document analysis processors (e.g. reading order).
+#: 6. ``max_image_dim``: Maximum pixel dimension for page images fed to the VLM.
+#: 7. ``verify_model``: Pre-flight check verifying the requested model is loaded on the VLM server.
+#: 8. ``pipeline_mode``: OCR execution pipeline (bbox-native ``grounded`` VLM workflow).
+#: 9. ``grounded_profile``: Optional grounded VLM protocol profile override (or ``None`` for auto).
+#: 10. ``spellcheck``: Post-OCR dictionary spellcheck mode ('none', 'auto', or ISO language code).
+#: 11. ``cross_page``: Multi-page cross-page text alignment and paragraph flow reconciliation.
+#: 12. ``preprocess_pages``: Master toggle for page preprocessing transforms before OCR.
+#: 13. ``orientation_detection``: Automatic detection and correction of EXIF/page rotation.
+#: 14. ``deskew``: Image deskewing to straighten tilted or rotated scans.
+#: 15. ``denoise``: Noise reduction filtering to eliminate scan artifacts.
+#: 16. ``normalize_contrast``: Dynamic contrast adjustment for low-contrast or faded documents.
+#: 17. ``crop_cleanup``: Margin cropping and border artifact cleanup.
+#: 18. ``document_processors``: Enabled post-OCR document analysis processors (e.g. reading order).
 
 
 def seed_config(settings: RuntimeSettings) -> dict[str, Any]:
     """Initial ``/api/config`` store: LLM coordinates from settings, the
-    rest at their historical workstation defaults.
-
-    Seeds the canonical configuration keys defined in
-    :data:`CONFIG_KEY_SET`. See :data:`CONFIG_KEY_SET` for the
-    detailed description of each exposed key.
-
-    Note on ``api_key`` masking (smell 6.86):
-        ``api_key`` is seeded with ``settings.llm_api_key`` in plaintext in the
-        internal service store. However, GET responses mask it as ``"******"``.
-        Subsequent config updates that submit the masked value ``"******"`` are
-        treated as no-ops by ``update_config``, avoiding accidental overwrites.
+    rest at grounded-only workstation defaults.
     """
     seeded: dict[str, Any] = dict(_SEED_DEFAULTS)
     seeded["api_base"] = settings.llm_api_base
     seeded["api_key"] = settings.llm_api_key
     seeded["model"] = settings.llm_model
-    for key in ("dpi", "concurrency", "dense_threshold", "max_image_dim"):
+    seeded["pipeline_mode"] = settings.ocr_pipeline_mode
+    seeded["grounded_profile"] = settings.grounded_profile
+    for key in ("dpi", "concurrency", "max_image_dim"):
         seeded[key] = getattr(settings, f"ocr_{key}")
     return seeded
 
 
-#: Boot-time defaults for every canonical ``/api/config`` key. The LLM
-#: coordinates (``api_base`` / ``api_key`` / ``model``) are seeded from
-#: ``RuntimeSettings`` at apply time instead of statically.
+#: Boot-time defaults for every canonical ``/api/config`` key.
 _SEED_DEFAULTS: dict[str, Any] = {
     "concurrency": 3,
     "dpi": 192,
-    "dense_mode": "auto",
-    "dense_threshold": 150,
     "max_image_dim": 1024,
-    "refine": True,
     "verify_model": True,
-    "pipeline_mode": "hybrid",
-    "self_correction": False,
-    "binarize": False,
-    "dual_engine": False,
+    "pipeline_mode": "grounded",
+    "grounded_profile": None,
     "spellcheck": "none",
     "cross_page": False,
     "preprocess_pages": False,
@@ -104,7 +83,6 @@ _SEED_DEFAULTS: dict[str, Any] = {
     "denoise": False,
     "normalize_contrast": False,
     "crop_cleanup": False,
-    "quality_routing": False,
     "document_processors": [],
 }
 

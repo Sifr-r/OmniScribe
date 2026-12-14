@@ -27,7 +27,9 @@ class AiEngineStatusCard extends ConsumerWidget {
     final activeProviderId = settingsState.activeProviderId;
     final activeModel = (settingsState.runtimeConfig?.model.isNotEmpty ?? false)
         ? settingsState.runtimeConfig!.model
-        : (settings.model.isNotEmpty ? settings.model : 'allenai/olmocr-2-7b');
+        : (settings.model.isNotEmpty
+            ? settings.model
+            : 'datalab-to/chandra-ocr-2');
 
     final isConfigured = settings.apiBase.isNotEmpty && activeModel.isNotEmpty;
 

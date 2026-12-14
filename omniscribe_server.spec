@@ -114,21 +114,18 @@ _CORDIS_PLUGINS = [
     "omniscribe.plugins.sample_pdfs",
 ]
 
-# Heavy ML deps and stdlib extras that PyInstaller's static analysis
-# routinely misses. ``collect_submodules`` pulls in the full tree so
-# we don't have to keep this list in lockstep with upstream releases.
+# Runtime packages and stdlib extras that PyInstaller's static analysis
+# routinely misses. Surya, torch, and torchvision were removed from base
+# runtime dependencies when OmniScribe migrated to the grounded-only VLM
+# architecture, shrinking the Windows server bundle dramatically.
 _RUNTIME_SUBMODULES = (
-    collect_submodules("surya")
-    + collect_submodules("torch")
-    + collect_submodules("torchvision")
-    + collect_submodules("pymupdf")
+    collect_submodules("pymupdf")
     + collect_submodules("omniscribe")
     + collect_submodules("starlette")
     + collect_submodules("fastapi")
     + collect_submodules("uvicorn")
     + collect_submodules("sniffio")
     + collect_submodules("h11")
-    + collect_submodules("scipy")
     + collect_submodules("pydantic_settings")
     # AnyIO imports its backends lazily. Collect the complete package;
     # the upstream hook only enumerates anyio._backends. Verified with
@@ -137,14 +134,6 @@ _RUNTIME_SUBMODULES = (
     # stdlib / third-party that PyInstaller's analysis under-detects
     # for the way the harness uses them (lazy imports, importlib).
     + [
-        "scipy._external.array_api_compat.numpy.fft",
-        "torch._C",
-        "torch.cuda",
-        "surya.model.recognition",
-        "surya.model.layout",
-        "surya.model.detection",
-        "surya.model.table_rec",
-        "surya.ocr",
         "defusedxml",
         "defusedxml.ElementTree",
         "importlib.metadata",
@@ -203,34 +192,10 @@ EXCLUDES = [
     # PyInstaller itself — accidentally self-including this in a
     # bundle is a known footgun.
     "PyInstaller",
-    # Sprint 4 bundle size optimization (Handoff §3, RFC 002):
-    # Strip unused transformers models. OmniScribe does not use these
-    # models; excluding them saves ~40-70 MB from bundle.
-    "transformers.models.deepseek_ocr2",
-    "transformers.models.glm_ocr",
-    "transformers.models.got_ocr2",
-    "transformers.models.lighton_ocr",
-    "transformers.models.paddleocr_vl",
-    "transformers.models.pp_ocrv5_mobile_det",
-    "transformers.models.pp_ocrv5_mobile_rec",
-    # NOTE: transformers.quantizers is intentionally NOT excluded, despite
-    # the Sprint 4 note above claiming the quantizers were unused. That was
-    # true of the transformers version pinned at the time; it stopped being
-    # true in transformers 5.x. `transformers.integrations.finegrained_fp8`
-    # now does a module-level
-    #   `from ..quantizers.quantizers_utils import get_module_from_name, ...`
-    # which is reached unconditionally via
-    # `transformers.processing_utils` -> `transformers.modeling_utils` ->
-    # `transformers.integrations.finegrained_fp8`. Excluding the subpackage
-    # therefore broke the frozen binary at *import* time, before any OCR
-    # request: the built exe died with
-    #   `ModuleNotFoundError: No module named 'transformers.quantizers'`
-    #   `[PYI-35824:ERROR] Failed to execute script 'run_server'`
-    # and could not serve `/api/health` at all. Verified 2026-10-04: with
-    # these two entries removed the build completes and the frozen exe
-    # boots and serves health. This is the same misclassification class as
-    # the anyio and pydantic_settings entries above — when excluding a
-    # subpackage, confirm no module-level import reaches it first.
+    # Heavy optional ML extras are excluded from the lean grounded server bundle.
+    "surya",
+    "torch",
+    "torchvision",
 ]
 
 

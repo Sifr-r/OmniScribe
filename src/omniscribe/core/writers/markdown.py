@@ -11,6 +11,7 @@ Renders document IR to GitHub-Flavored Markdown (GFM):
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 from omniscribe.core.block_tree import TableNode, block_type_str
@@ -161,6 +162,21 @@ def _render_page(
     return nl2.join(blocks)
 
 
+def _safe_markdown_comment_text(text: str) -> str:
+    cleaned = _clean_text(text)
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "- -")
+    if cleaned.endswith("-"):
+        cleaned = cleaned[:-1] + " -"
+    return cleaned.strip()
+
+
+def _code_fence_for(code_text: str) -> str:
+    runs = re.findall(r"`+", code_text)
+    max_run = max((len(r) for r in runs), default=0)
+    return "`" * max(3, max_run + 1)
+
+
 def _render_block(node: BlockNode | TableNode | Any) -> str:
     if isinstance(node, TableNode):
         return _render_table(node)
@@ -184,8 +200,9 @@ def _render_block(node: BlockNode | TableNode | Any) -> str:
 
     if bt == "code":
         code_text = node.text.strip("\n")
+        fence = _code_fence_for(code_text)
         nl = chr(10)
-        return f"```{nl}{code_text}{nl}```"
+        return f"{fence}{nl}{code_text}{nl}{fence}"
 
     if bt == "equation":
         latex = getattr(node, "latex", None) or node.text
@@ -206,15 +223,15 @@ def _render_block(node: BlockNode | TableNode | Any) -> str:
         return val
 
     if bt == "page_header":
-        clean = _clean_text(node.text)
+        clean = _safe_markdown_comment_text(node.text)
         return f"<!-- PageHeader: {clean} -->" if clean else ""
 
     if bt == "page_footer":
-        clean = _clean_text(node.text)
+        clean = _safe_markdown_comment_text(node.text)
         return f"<!-- PageFooter: {clean} -->" if clean else ""
 
     if bt == "page_number":
-        clean = _clean_text(node.text)
+        clean = _safe_markdown_comment_text(node.text)
         return f"<!-- PageNumber: {clean} -->" if clean else ""
 
     text = _render_spans_or_text(node)

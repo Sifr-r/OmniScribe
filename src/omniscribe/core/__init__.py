@@ -1,6 +1,7 @@
 """Core OCR processing modules."""
 
-from omniscribe.core.aligner import HybridAligner
+from __future__ import annotations
+
 from omniscribe.core.document import DocumentBlock, DocumentPage, DocumentResult
 from omniscribe.core.evaluation import EvaluationMetrics, evaluate_document
 from omniscribe.core.imaging.page_preprocess import (
@@ -45,7 +46,6 @@ __all__ = (
     "DocumentProcessorRegistry",
     "DocumentResult",
     "EvaluationMetrics",
-    "HybridAligner",
     "LayoutEnrichmentProcessor",
     "LocalPagePreprocessor",
     "OCRProcessor",

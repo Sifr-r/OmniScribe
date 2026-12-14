@@ -27,7 +27,6 @@ from omniscribe.core.ocr_quality import (
     build_trust_orchestrator,
 )
 from omniscribe.pipeline import OCRPipeline
-from tests.conftest import _StubOCR
 
 # ---------------------------------------------------------------------------
 # Stubs — kept local so the file is self-contained.
@@ -163,82 +162,6 @@ def test_build_trust_orchestrator_returns_default_impl():
 
 
 # ---------------------------------------------------------------------------
-# HybridEngine wiring
-# ---------------------------------------------------------------------------
-
-
-class TestHybridEngineTrustWiring:
-    async def test_no_orchestrator_means_no_call(self, stub_ocr):
-        """Default `None` orchestrator: pipeline behaves exactly as before."""
-        pipe = OCRPipeline(_StubAligner(), stub_ocr, _StubPDF(n_pages=2))
-        await pipe.run("in.pdf", "out.pdf", concurrency=2, refine=False)
-        # Nothing to assert about a non-call; the real assertion is that
-        # the run completes without touching any trust path.
-        assert pipe.last_document_result is not None
-        for page in pipe.last_document_result.pages:
-            for block in page.blocks:
-                assert block.trust_score is None
-                assert block.trust_flags is None
-
-    async def test_orchestrator_called_once_per_page(self, stub_ocr):
-        orchestrator = _RecordingOrchestrator()
-        pipe = OCRPipeline(
-            _StubAligner(),
-            stub_ocr,
-            _StubPDF(n_pages=3),
-            trust_orchestrator=orchestrator,
-        )
-        await pipe.run(
-            "in.pdf",
-            "out.pdf",
-            concurrency=2,
-            refine=False,
-            trust_model_id="unit-test-model",
-        )
-        assert len(orchestrator.calls) == 3
-        # Every call saw a non-None model_id.
-        assert all(call[2] == "unit-test-model" for call in orchestrator.calls)
-        # First call saw 3 blocks (StubAligner default).
-        assert len(orchestrator.calls[0][1]) == 3
-
-    async def test_orchestrator_output_flows_to_document_result(self, stub_ocr):
-        orchestrator = _RecordingOrchestrator()
-        pipe = OCRPipeline(
-            _StubAligner(),
-            stub_ocr,
-            _StubPDF(n_pages=1),
-            trust_orchestrator=orchestrator,
-        )
-        await pipe.run("in.pdf", "out.pdf", refine=False)
-        doc = pipe.last_document_result
-        assert doc is not None
-        for page in doc.pages:
-            for block in page.blocks:
-                assert block.trust_score == 0.42
-                assert block.trust_flags == ("stub_flag",)
-
-    async def test_orchestrator_failure_does_not_sink_pipeline(self, stub_ocr):
-        """A failing orchestrator must not raise; engine keeps the original
-        blocks (with ``trust_score=None``) so the PDF still gets written.
-        """
-        orchestrator = _RecordingOrchestrator(fail=True)
-        pipe = OCRPipeline(
-            _StubAligner(),
-            stub_ocr,
-            _StubPDF(n_pages=2),
-            trust_orchestrator=orchestrator,
-        )
-        # Should not raise.
-        await pipe.run("in.pdf", "out.pdf", refine=False)
-        # All orchestrator calls fired before the failure took effect,
-        # so per-page isolation was per-page: the first call raised, but
-        # the engine caught it. We assert the failure path was hit and
-        # the pipeline still produced a DocumentResult.
-        assert len(orchestrator.calls) >= 1
-        assert pipe.last_document_result is not None
-
-
-# ---------------------------------------------------------------------------
 # GroundedEngine wiring
 # ---------------------------------------------------------------------------
 
@@ -247,32 +170,55 @@ class TestGroundedEngineTrustWiring:
     async def test_no_orchestrator_means_no_call(self):
         backend = _StubGroundedBackend(n_pages=2)
         pipe = OCRPipeline(
-            aligner=None,
-            ocr_processor=None,
             pdf_handler=_StubPDF(n_pages=2),
             grounded_backend=backend,  # type: ignore[arg-type]
         )
         await pipe.run("in.pdf", "out.pdf")
+        assert pipe.last_document_result is not None
         for page in pipe.last_document_result.pages:
             for block in page.blocks:
                 assert block.trust_score is None
                 assert block.trust_flags is None
 
-    async def test_orchestrator_called_once_per_page_with_none_image(self):
-        backend = _StubGroundedBackend(n_pages=2)
+    async def test_orchestrator_called_once_per_page(self):
+        backend = _StubGroundedBackend(n_pages=3)
         orchestrator = _RecordingOrchestrator()
         pipe = OCRPipeline(
-            aligner=None,
-            ocr_processor=None,
-            pdf_handler=_StubPDF(n_pages=2),
+            pdf_handler=_StubPDF(n_pages=3),
             grounded_backend=backend,  # type: ignore[arg-type]
             trust_orchestrator=orchestrator,
         )
         await pipe.run("in.pdf", "out.pdf", trust_model_id="grounded-model")
-        # Two pages → two orchestrator calls.
-        assert len(orchestrator.calls) == 2
-        # Every call saw the configured model id.
+        assert len(orchestrator.calls) == 3
         assert all(call[2] == "grounded-model" for call in orchestrator.calls)
+
+    async def test_orchestrator_output_flows_to_document_result(self):
+        backend = _StubGroundedBackend(n_pages=1)
+        orchestrator = _RecordingOrchestrator()
+        pipe = OCRPipeline(
+            pdf_handler=_StubPDF(n_pages=1),
+            grounded_backend=backend,  # type: ignore[arg-type]
+            trust_orchestrator=orchestrator,
+        )
+        await pipe.run("in.pdf", "out.pdf")
+        doc = pipe.last_document_result
+        assert doc is not None
+        for page in doc.pages:
+            for block in page.blocks:
+                assert block.trust_score == 0.42
+                assert block.trust_flags == ("stub_flag",)
+
+    async def test_orchestrator_failure_does_not_sink_pipeline(self):
+        backend = _StubGroundedBackend(n_pages=2)
+        orchestrator = _RecordingOrchestrator(fail=True)
+        pipe = OCRPipeline(
+            pdf_handler=_StubPDF(n_pages=2),
+            grounded_backend=backend,  # type: ignore[arg-type]
+            trust_orchestrator=orchestrator,
+        )
+        await pipe.run("in.pdf", "out.pdf")
+        assert len(orchestrator.calls) >= 1
+        assert pipe.last_document_result is not None
 
 
 # ---------------------------------------------------------------------------
@@ -282,33 +228,25 @@ class TestGroundedEngineTrustWiring:
 
 class TestEngineBaseTrustField:
     def test_default_no_orchestrator(self):
-        # Bare-bones engine constructed through OCRPipeline to assert the
-        # base field wiring without spinning up real OCR.
         pipe = OCRPipeline(
-            _StubAligner(),
-            _StubOCR(),
-            _StubPDF(n_pages=1),
+            pdf_handler=_StubPDF(n_pages=1),
+            grounded_backend=_StubGroundedBackend(n_pages=1),  # type: ignore[arg-type]
         )
         assert pipe._engine.trust_orchestrator is None
 
     def test_injected_orchestrator_is_forwarded(self):
         orchestrator = _RecordingOrchestrator()
         pipe = OCRPipeline(
-            _StubAligner(),
-            _StubOCR(),
-            _StubPDF(n_pages=1),
+            pdf_handler=_StubPDF(n_pages=1),
+            grounded_backend=_StubGroundedBackend(n_pages=1),  # type: ignore[arg-type]
             trust_orchestrator=orchestrator,
         )
         assert pipe._engine.trust_orchestrator is orchestrator
 
     async def test_default_apply_trust_is_noop(self):
-        """EngineBase._apply_trust must be a passthrough when no orchestrator
-        is configured — this is the contract every engine subclass falls
-        back to."""
         pipe = OCRPipeline(
-            _StubAligner(),
-            _StubOCR(),
-            _StubPDF(n_pages=1),
+            pdf_handler=_StubPDF(n_pages=1),
+            grounded_backend=_StubGroundedBackend(n_pages=1),  # type: ignore[arg-type]
         )
         assert pipe._engine.trust_orchestrator is None
 

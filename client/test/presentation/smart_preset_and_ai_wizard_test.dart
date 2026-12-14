@@ -59,7 +59,6 @@ void main() {
         (tester) async {
       const customSettings = ProcessSettings(
         dpi: 350,
-        denseThreshold: 220,
         deskew: true,
       );
 
@@ -220,7 +219,7 @@ void main() {
       await tester.ensureVisible(find.text('Pick'));
       await tester.tap(find.text('Pick'));
       await tester.pumpAndSettle();
-      expect(find.text('allenai/olmocr-2-7b'), findsWidgets);
+      expect(find.text('datalab-to/chandra-ocr-2'), findsWidgets);
     });
   });
 }

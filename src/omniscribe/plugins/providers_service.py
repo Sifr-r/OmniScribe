@@ -123,7 +123,15 @@ PROVIDER_TEMPLATES: dict[str, ProviderConfig] = {
         display_name="LM Studio",
         format=_O,
         api_url="http://localhost:1234/v1",
-        models=["allenai/olmocr-2-7b"],
+        models=[
+            "datalab-to/chandra-ocr-2",
+            "PaddlePaddle/PaddleOCR-VL",
+            "zai-org/GLM-OCR",
+            "lightonai/LightOnOCR-2-1B-bbox",
+            "deepseek-ai/DeepSeek-OCR-2",
+            "rednote-hilab/dots.ocr",
+            "qwen/qwen3-vl-8b",
+        ],
         requires_auth=False,
     ),
     "openai": ProviderConfig(
@@ -152,7 +160,11 @@ PROVIDER_TEMPLATES: dict[str, ProviderConfig] = {
         display_name="Ollama",
         format=_OL,
         api_url="http://localhost:11434",
-        models=[],
+        models=[
+            "glm-ocr",
+            "qwen3-vl:8b",
+            "deepseek-ocr",
+        ],
         requires_auth=False,
     ),
     "databricks": ProviderConfig(

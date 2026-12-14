@@ -26,7 +26,7 @@ uv run pytest -m "not slow"
 # Full gate — run before merge / PR:
 uv run pytest
 uv run pytest -m slow
-uv run pytest tests/core/test_aligner.py -v
+uv run pytest tests/core/grounded/ -v
 ```
 
 - The CI type gate is `uv run mypy src tests` (`.github/workflows/test.yml`) — the
@@ -34,9 +34,8 @@ uv run pytest tests/core/test_aligner.py -v
   `make typecheck` target cover production code only, so a typing error under
   `tests/` passes them and still fails CI.
 - `pytest-asyncio` uses auto mode. Write `async def test_...` without decorators.
-- Slow tests load Surya and may download its model on the first run.
 - Markers are `slow` and `slow_dataset`:
-  - `slow` — loads the Surya detection predictor (~5s first run, ~500 MB model weight).
+  - `slow` — heavier rasterization/memory or multi-page integration tests.
   - `slow_dataset` — runs the checked-in OCR-Quality and KIE-HVQA mini-fixture regressions. Full-fixture paths remain gated until `scripts/fetch_datasets.py` has an approved upstream license review and downloads the external datasets.
 - Pre-commit hooks run ruff (check + format) and mypy automatically on every commit. Install with `uv tool run pre-commit install`.
 
@@ -73,7 +72,7 @@ Source directories are split into **core** (OCR pipeline and API surface) and **
 
 | Path | Scope |
 | --- | --- |
-| `src/omniscribe/core/` | OCR engines, alignment, PDF/image handling, document model, workflows, processors, translation, grounded backends, OCR quality trust layer |
+| `src/omniscribe/core/` | Grounded VLM OCR profiles/parsers/recovery, PDF/image handling, document model, grounded workflow & repair, processors, translation, OCR quality trust layer |
 | `src/omniscribe/harness/` | Cordis-style plugin harness: Context (services/events/effects/router queue), Loader (YAML + patches + env overrides), Plugin base |
 | `src/omniscribe/plugins/` | The fourteen boot plugins (runtime, logging, state_backend, artifacts, jobs, progress, providers, health, documents, translate, transcribe, glossary, ocr, sample_pdfs) and their Protocol seams |
 | `src/omniscribe/pipeline.py` | `OCRPipeline` facade |
@@ -88,7 +87,7 @@ uv run mypy src
 uv run pytest -m "not slow"
 ```
 
-If the change touches `core/aligner.py`, `core/workflows/`, or `core/ocr/`, also run `uv run pytest tests/core/test_aligner.py tests/core/ocr/test_ocr.py -v`.
+If the change touches `core/grounded/`, `core/workflows/`, or `core/ocr/`, also run `uv run pytest tests/core/grounded/ tests/core/workflows/ tests/core/ocr/test_ocr.py -v`.
 
 ### Peripheral — focused validation
 
@@ -107,7 +106,7 @@ If a change touches **any** core path, run the full fast gate. If it is peripher
 
 - Python 3.11 or newer. Use `uv`; do not install dependencies with `pip`.
 - Prefer self-documenting code and docstrings. Add comments only when they clarify non-obvious behavior.
-- Keep `tqdm_patch.apply()` before `from surya.detection import DetectionPredictor` in `core/aligner.py`.
+- OmniScribe uses a grounded-only VLM OCR pipeline (`GroundedEngine` + `PromptedGroundedOCR`); do not re-introduce Surya or `torch` into base dependencies (`torch` belongs only in optional `[trocr]` and `[nllb]` extras).
 - Keep bboxes normalized as `[x0, y0, x1, y1]` in `0..1` until `PDFHandler.embed_structured_text`.
 - Treat image inputs as first-class inputs. PDF and image paths share the output writer.
 - OmniScribe is Web UI/API-first. The historical user-facing `omniscribe <file.pdf>` CLI script has been deprecated; do not add or restore it (`OCRPipeline` remains importable for in-process programmatic use). Instead, `pyproject.toml` installs exactly 4 dedicated CLI entrypoints:
@@ -132,37 +131,30 @@ If a change touches **any** core path, run the full fast gate. If it is peripher
 ## Pipeline Paths
 
 ```text
-PDF/image -> pages -> Surya detection (+ whitespace + text-layer recall) -> sparse: full-page OCR -> DP alignment -> refine ---------------+
-                                    \-> dense: per-box OCR --------------------------------------------------------------------------------+-> post-process -> DocumentResult -> optional processors -> searchable PDF
-
-PDF/image -> grounded bbox-native VLM -> post-process -> DocumentResult -> optional processors -> searchable PDF
+PDF/image -> rasterize (+ optional preprocessing) -> grounded bbox-native VLM (with adaptive overflow/truncation recovery) -> optional quality repair (crop re-OCR + PDF text-layer verification) -> post-process -> DocumentResult (+ optional processors & trust layer) -> searchable PDF
 ```
 
-- Hybrid is the default: Surya detection, optional whitespace-recall and text-layer-recall supplements, VLM OCR, DP alignment, optional refine, optional post-processing, embed.
-- Dense hybrid pages use per-box OCR. `dense_mode="auto"` switches when box count exceeds `dense_threshold`.
-- Grounded OCR uses `grounded_backend=` and skips Surya, DP alignment, and refine.
+- Grounded is the sole OCR workflow (`GroundedEngine` + `PromptedGroundedOCR`), eliminating Surya layout detection, DP alignment, and `torch` from the OCR path.
+- `PromptedGroundedOCR` resolves a family-native protocol profile (`chandra`, `deepseek_ocr`, `lighton_ocr`, `paddleocr_vl`, `dots_ocr`, `glm_ocr`, `qwen_vl`, `generic_json`), supports adaptive 2-tier recovery (overlapping band tiling on context overflow/truncation + JSON fallback retry on non-blank pages), and clamps local/LAN endpoint concurrency when configured.
 
 ## Key Files
 
 | File | Role |
 | --- | --- |
 | `src/omniscribe/server.py` | FastAPI application, server entry point, `omniscribe-server` script |
-| `src/omniscribe/pipeline.py` | `OCRPipeline` facade — picks `HybridEngine` or `GroundedEngine` based on injected components |
+| `src/omniscribe/pipeline.py` | `OCRPipeline` facade — drives `GroundedEngine` with injected backend, processors, and trust orchestrator |
 | `src/omniscribe/confidence_eval.py` | Package-root confidence eval (fixture loader, IoU matching, `ConfidenceReport`) for `scripts/confidence_*.py` |
 | `src/omniscribe/core/document.py` | Normalized DocumentResult IR and legacy pages-data adapter |
 | `src/omniscribe/core/processors/` | Local deterministic document processors (`reading_order`, `quality`, `structure`, `section`, `layout`, `table`) and builder |
-| `src/omniscribe/core/imaging/page_preprocess.py` | Local hybrid-path page preprocessing |
+| `src/omniscribe/core/imaging/page_preprocess.py` | Local page image preprocessing (orientation, deskew, denoise, contrast, crop) |
 | `src/omniscribe/core/imaging/` | Imaging subpackage: `page_preprocess.py` (orientation/deskew/denoise/contrast/crop), `handwriting.py` (handwriting preprocessor), `utils.py` (image helpers) |
 | `src/omniscribe/core/ocr_quality/routing.py` | Quality routing recommendation metadata |
 | `src/omniscribe/core/evaluation.py` | Local evaluation metric helpers (lightweight, for processor result scoring) |
 | `src/omniscribe/core/writers/docx.py` | Markdown → `.docx` converter for the docx export route |
 | `src/omniscribe/core/writers/` | Output writers subpackage: `docx.py`, `docx_tree.py`, `html.py`, `tree_json.py`, and `exporter_base.py` (`BaseDocumentExporter` ABC) |
-| `src/omniscribe/core/recall/` | Recall boosters subpackage: `whitespace.py` (pixel-statistics candidates) and `text_layer.py` (embedded-text-layer recovery) |
+| `src/omniscribe/core/recall/text_layer.py` | Embedded-text-layer verification source (`PdfTextLayerRecall` + `token_agreement`); `OMNISCRIBE_TEXT_LAYER_RECALL` kill switch; strict no-op for scans and image inputs |
 | `src/omniscribe/core/llm/` | LLM client subpackage: `client.py` (OpenAI-compatible VLM client), `providers.py`, `temperatures.py` |
 | `src/omniscribe/core/translate/` | Translation subpackage: `workflow.py` (LangGraph workflow), `config.py`, `dual.py`, `nllb.py`, `entity_memory.py`, `glossary.py`, `tree.py` |
-| `src/omniscribe/core/aligner.py` | Surya detection and DP alignment |
-| `src/omniscribe/core/recall/whitespace.py` | Whitespace recall booster — pixel-statistics text-line candidates merged into Surya detection on the hybrid path; `OMNISCRIBE_WHITESPACE_RECALL` kill switch, INFO run summary, fail-open per page |
-| `src/omniscribe/core/recall/text_layer.py` | Text-layer recall source — recovers lines Surya missed from a digital PDF's embedded text layer (second box source, merged after the whitespace booster); `OMNISCRIBE_TEXT_LAYER_RECALL` kill switch, INFO run summary, fail-open per page; strict no-op for scans and image inputs |
 | `src/omniscribe/core/ocr/` | OpenAI/Anthropic/Ollama multi-format client, prompts, limits, filters, and resilience (retry + circuit breaker) |
 | `src/omniscribe/core/ocr_quality/` | OCR Quality Trust Layer (watermark, script detector, hallucination guard, Platt scaling calibration, trust scorer, orchestrator) |
 | `src/omniscribe/core/transcription/` | Speech-to-text audio transcription engines (local & OpenAI-compatible API backends) |
@@ -170,16 +162,14 @@ PDF/image -> grounded bbox-native VLM -> post-process -> DocumentResult -> optio
 | `src/omniscribe/core/glossary_sources/` | Glossary import parsers (TBX, CSV, JSON, URL, SQL, Git, TMX, XLIFF) |
 | `src/omniscribe/core/ocr/resilience.py` | `is_transient_error` classification, `CircuitBreaker` (closed/open/half-open), `CircuitOpenError` |
 | `src/omniscribe/core/pdf/` | PDF/image rasterization (`rasterizer.py`), sandwich PDF embedding (`embedder.py`), and `PDFHandler` facade (`handler.py`) |
-| `src/omniscribe/core/grounded/` | Grounded backends and bbox JSON parsers (retry + circuit breaker on the VLM call) |
+| `src/omniscribe/core/grounded/` | Grounded VLM profiles (`profiles.py`), multi-protocol bbox parsers (`parsers.py`), adaptive recovery/tiling (`recovery.py`), and `PromptedGroundedOCR` (`prompted.py`) |
 | `src/omniscribe/core/postprocess.py` | Dictionary spellcheck |
 | `src/omniscribe/core/translate/config.py` | Core-owned async translation settings |
 | `src/omniscribe/core/translate/workflow.py` | Optional LangGraph translation workflow |
-| `src/omniscribe/core/workflows/base.py` | `EngineBase` + `OutputWriter` / `DocumentResultWriter` / `ProgressCallback` / `WarningCallback` shared by both engines |
-| `src/omniscribe/core/workflows/utils.py` | Stand-alone workflow helper functions (`parse_page_range`, `_estimate_confidence`, `_decode_page_image`, `_drop_refined_duplicates`) and constants |
-| `src/omniscribe/core/workflows/stages/` | Decomposed hybrid stages: `conversion.py` (`HybridConverter`), `layout.py` (`HybridLayoutDetector`), `ocr.py` (`HybridOcrRunner`), `refine.py` (`HybridRefiner`) |
-| `src/omniscribe/core/workflows/hybrid.py` | `HybridEngine` — stage-based hybrid orchestrator |
-| `src/omniscribe/core/workflows/grounded.py` | `GroundedEngine` — single bbox-native VLM call → post-process → processors → output |
-| `src/omniscribe/core/workflows/repair.py` | `QualityRepairLoop` / `RepairOptions` — engine-agnostic block-level low-confidence re-OCR with stall guard and fail-open |
+| `src/omniscribe/core/workflows/base.py` | `EngineBase` + `OutputWriter` / `DocumentResultWriter` / `ProgressCallback` / `WarningCallback` |
+| `src/omniscribe/core/workflows/utils.py` | Stand-alone workflow helper functions (`parse_page_range`, `_estimate_confidence`, `_normalize_for_dedup`, `validate_bbox_coordinates`) |
+| `src/omniscribe/core/workflows/grounded.py` | `GroundedEngine` — single bbox-native VLM pass + live streaming → optional repair → post-process → processors → output |
+| `src/omniscribe/core/workflows/repair.py` | `QualityRepairLoop` / `RepairOptions` — block-level low-confidence & text-layer-mismatch re-OCR with stall guard and fail-open |
 | `src/omniscribe/resources/dictionaries/` | Packaged spellcheck dictionaries |
 | `src/omniscribe/resources/calibration/` | Pre-trained model confidence calibration files (e.g. `qwen2_5_vl_72b.json`) |
 | `src/omniscribe/harness/context.py` | Harness `Context`: Protocol-keyed services, LIFO effect disposal, event subscriptions, `mount_router`/`routes()` |

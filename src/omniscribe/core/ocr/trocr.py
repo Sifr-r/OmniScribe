@@ -65,7 +65,10 @@ class TrOCREngine:
 
             device = self._device or ("cuda" if torch.cuda.is_available() else "cpu")
             processor = AutoProcessor.from_pretrained(self.model_name)
-            model = AutoModelForCausalLM.from_pretrained(self.model_name).to(device)  # type: ignore
+            loaded_model = typing.cast(
+                typing.Any, AutoModelForCausalLM.from_pretrained(self.model_name)
+            )
+            model = loaded_model.to(device)
             pipeline_func = typing.cast(typing.Any, pipeline)
             self._pipeline = pipeline_func(
                 "image-to-text",

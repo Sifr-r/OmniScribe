@@ -111,9 +111,12 @@ def test_block_tree_as_bbox_enforces_length_and_coerces_floats():
 
 
 async def test_pipeline_records_document_result_without_changing_return_value():
-    pipe = OCRPipeline(_Aligner(), _OCR(), _PDF())
+    pipe = OCRPipeline(
+        pdf_handler=_PDF(),
+        grounded_backend=_GroundedStub([([0.1, 0.2, 0.3, 0.4], "hello")]),
+    )
 
-    pages_text = await pipe.run("in.pdf", "out.pdf", refine=False)
+    pages_text = await pipe.run("in.pdf", "out.pdf")
 
     assert pages_text == {0: ["hello"]}
     assert pipe.last_document_result is not None
@@ -139,13 +142,12 @@ async def test_registry_runs_processors_in_order():
 async def test_pipeline_processors_feed_existing_output_writer():
     pdf = _PDF()
     pipe = OCRPipeline(
-        _Aligner(),
-        _OCR(),
-        pdf,
+        pdf_handler=pdf,
+        grounded_backend=_GroundedStub([([0.1, 0.2, 0.3, 0.4], "hello")]),
         document_processors=[_SuffixProcessor("!")],  # type: ignore[list-item]
     )
 
-    pages_text = await pipe.run("in.pdf", "out.pdf", refine=False)
+    pages_text = await pipe.run("in.pdf", "out.pdf")
 
     assert pages_text == {0: ["hello!"]}
     assert pdf.pages_data[0][0][1] == "hello!"
@@ -283,41 +285,36 @@ async def test_section_analysis_processor_groups_blocks_under_headings():
 async def test_pipeline_reading_order_processor_feeds_output_writer():
     pdf = _PDF()
     pipe = OCRPipeline(
-        _ReverseAligner(), _OCR(), pdf, document_processors=[ReadingOrderProcessor()]
+        pdf_handler=pdf,
+        grounded_backend=_GroundedStub(
+            [
+                ([0.1, 0.5, 0.3, 0.6], "bottom"),
+                ([0.1, 0.1, 0.3, 0.2], "top"),
+            ]
+        ),
+        document_processors=[ReadingOrderProcessor()],
     )
 
-    pages_text = await pipe.run("in.pdf", "out.pdf", refine=False)
+    pages_text = await pipe.run("in.pdf", "out.pdf")
 
     assert pages_text == {0: ["top", "bottom"]}
     assert [text for _, text in pdf.pages_data[0]] == ["top", "bottom"]
 
 
-class _Aligner:
-    def get_detected_boxes_batch(self, images):
-        return [[[0.1, 0.2, 0.3, 0.4]] for _ in images]
+class _GroundedStub:
+    def __init__(self, items: list[tuple[list[float], str]]) -> None:
+        self._items = items
 
-    def align_text(self, structured, lines):
-        return [(bbox, "\n".join(lines)) for bbox, _ in structured]
+    async def ocr_document(self, pdf_path: str, *args, **kwargs):
+        from omniscribe.core.grounded import GroundedBlock, GroundedResponse
 
-
-class _ReverseAligner:
-    def get_detected_boxes_batch(self, images):
-        return [
-            [
-                [0.1, 0.5, 0.3, 0.6],
-                [0.1, 0.1, 0.3, 0.2],
-            ]
-            for _ in images
-        ]
-
-    def align_text(self, structured, lines):
-        texts = ["bottom", "top"]
-        return [(bbox, texts[index]) for index, (bbox, _) in enumerate(structured)]
-
-
-class _OCR:
-    async def perform_ocr(self, image_base64, **kwargs):
-        return ["hello"]
+        return GroundedResponse(
+            blocks=[
+                GroundedBlock(page_index=0, bbox=bbox, text=text)
+                for bbox, text in self._items
+            ],
+            page_sizes=[(1000, 1000)],
+        )
 
 
 class _PDF:

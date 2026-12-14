@@ -19,9 +19,10 @@ reproducer for that bug class).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import httpx
 from openai import AsyncOpenAI
@@ -29,11 +30,34 @@ from openai import AsyncOpenAI
 from omniscribe.core.grounded.models import (
     GroundedBlock,
     GroundedResponse,
+    PageCompleteCallback,
     ProgressCallback,
     WarningCallback,
 )
-from omniscribe.core.grounded.parsers import _parse_grounded_json
+from omniscribe.core.grounded.parsers import parse_grounded_output
+from omniscribe.core.grounded.profiles import (
+    DEFAULT_GROUNDING_PROMPT,
+    GENERIC_JSON_PROFILE,
+    GROUNDED_OCR_SYSTEM_MESSAGE,
+    GROUNDED_PROMPT_VERSION,
+    GroundedModelProfile,
+    resolve_grounded_profile,
+)
 from omniscribe.core.grounded.rasterize import _rasterize_to_jpeg_pages
+from omniscribe.core.grounded.recovery import (
+    FALLBACK_JSON_RECOVERY_PROMPT,
+    deduplicate_tile_blocks,
+    is_context_overflow_error,
+    is_page_non_blank,
+    is_truncated_response,
+    remap_tile_blocks,
+    resolve_effective_concurrency,
+    split_page_into_tiles,
+)
+from omniscribe.core.imaging.page_preprocess import (
+    PagePreprocessingOptions,
+    PagePreprocessor,
+)
 from omniscribe.core.llm.client import call_llm
 from omniscribe.core.llm.temperatures import TEMPERATURE_GROUNDED
 from omniscribe.core.ocr import (
@@ -51,68 +75,11 @@ from omniscribe.core.ocr.resilience import (
     get_default_circuit_breaker_registry,
     is_transient_error,
 )
-from omniscribe.core.workflows.base import OCRCancelled
+from omniscribe.core.workflows.base import CancelCheck, OCRCancelled
 from omniscribe.utils.prompt_safety import sanitize_prompt_input
 from omniscribe.utils.security import create_pinned_client
 
 logger = logging.getLogger(__name__)
-
-# Bumped when the user-facing prompt body changes. Named independently
-# from the OCR / translation prompt versions so a future bump here does
-# not imply one anywhere else.
-GROUNDED_PROMPT_VERSION = "2026-08-15.v1"
-
-DEFAULT_GROUNDING_PROMPT = (
-    "You are an exhaustive OCR engine. Output a JSON array covering EVERY "
-    "VISUAL LINE of text on this page: headers, form labels, field names, "
-    "body paragraphs, numbered items, signatures, footnotes — all of it.\n"
-    "\n"
-    "CRITICAL — line segmentation: emit ONE element PER VISUAL LINE. If a "
-    "phrase wraps onto two lines on the page, that is TWO elements, not "
-    "one — even if the lines belong to the same sentence, paragraph, or "
-    "phrase. Never join lines together. Never collapse a line break into "
-    "a space. Hand-written notes especially have line breaks that printed "
-    "text wouldn't — preserve every one of them. Each bbox must tightly "
-    "enclose a SINGLE line.\n"
-    "\n"
-    "Worked example — if the page contains the four visual lines:\n"
-    "  schwache Grenzen\n"
-    "  im Kopf\n"
-    "  Linke\n"
-    "  weiblich\n"
-    "emit FOUR elements, one per line. Do NOT emit one element with "
-    'content "schwache Grenzen im Kopf" and another with "Linke '
-    'weiblich" — joining lines is wrong even when the resulting phrase '
-    "reads naturally.\n"
-    "\n"
-    "Each element must have this exact shape: "
-    '{"bbox_2d": [x1, y1, x2, y2], "content": "<text of that one line>"} '
-    "where bbox_2d is pixel coordinates in the image (x1<x2, y1<y2). The "
-    "bbox height must match a single line of text. If your bbox is tall "
-    "enough to contain two lines, you have joined two lines — split it "
-    "into two elements.\n"
-    "\n"
-    "For multi-column layouts, read each column top-to-bottom before "
-    "moving to the next column; never interleave lines across columns.\n"
-    "\n"
-    "If the page contains no readable text, emit an empty JSON array []. "
-    "Do not synthesize a single placeholder element.\n"
-    "\n"
-    "Do not skip small labels. Do not summarize. Do not paraphrase. "
-    "No markdown fences, no prose — only the raw JSON array."
-)
-
-# Companion system message. Prepended so the role identity sits in the
-# system role and the user turn can stay focused on the line-segmentation
-# rules above. Same "don't invent, emit empty array on blank pages" guard
-# lives here as a belt-and-suspenders reinforcement.
-GROUNDED_OCR_SYSTEM_MESSAGE = (
-    "You are an exhaustive OCR engine. "
-    "Your output is a JSON array of every visual line of text on the page, "
-    "with tight bounding boxes. "
-    "Never join two visual lines into one element. "
-    "If the page has no readable text, emit [] — do not invent."
-)
 
 CROP_OCR_PROMPT = (
     "You are a precise OCR engine. Transcribe EVERY line of text visible "
@@ -235,13 +202,22 @@ class PromptedGroundedOCR:
         max_tokens: int = 8192,
         concurrency: int = 1,
         resolved_ip: str | None = None,
+        profile: str | GroundedModelProfile | None = None,
+        page_preprocessor: PagePreprocessor | None = None,
+        *,
+        clamp_local_concurrency: bool = False,
+        enable_adaptive_recovery: bool = True,
+        tile_count: int = 2,
+        tile_overlap: float = 0.10,
+        response_recorder: Callable[[int, str, int, int], None] | None = None,
+        replay_responses: Mapping[int, str] | None = None,
     ):
         # H2/H4 audit fix: read LLM coordinates from load_settings()
         # rather than os.getenv so the centralised configuration is the
         # single source of truth. The retry/breaker knobs below still
         # use os.getenv for now (the audit flagged only the api_base /
         # api_key / model fields as a residual gap from the F1.9 fix).
-        from omniscribe.config import load_settings
+        from omniscribe.config import DEFAULT_GROUNDED_MODEL, load_settings
 
         settings = load_settings()
         # Honor .env / environment overrides the same way OCRProcessor does,
@@ -250,16 +226,29 @@ class PromptedGroundedOCR:
         self.api_base: str = (
             api_base or settings.llm_api_base or "http://localhost:1234/v1"
         )
-        self.model: str = model or settings.llm_model or "qwen/qwen3-vl-8b"
+        self.model: str = model or settings.llm_model or DEFAULT_GROUNDED_MODEL
         self.api_key: str = (
             api_key if api_key is not None else (settings.llm_api_key or "lm-studio")
         )
+        if isinstance(profile, GroundedModelProfile):
+            self.profile: GroundedModelProfile = profile
+        else:
+            self.profile = resolve_grounded_profile(
+                self.model, explicit_profile=profile
+            )
         self.max_image_dim = max_image_dim
         self.dpi = dpi
-        self.prompt = prompt or DEFAULT_GROUNDING_PROMPT
+        self.prompt = prompt if prompt is not None else self.profile.prompt
         self.timeout_s = timeout_s
         self.max_tokens = max_tokens
         self.concurrency = concurrency
+        self.page_preprocessor = page_preprocessor
+        self.clamp_local_concurrency = clamp_local_concurrency
+        self.enable_adaptive_recovery = enable_adaptive_recovery
+        self.tile_count = max(2, int(tile_count))
+        self.tile_overlap = float(tile_overlap)
+        self.response_recorder = response_recorder
+        self.replay_responses = replay_responses
         # SSRF pin, same contract as ``core.ocr.processor.OCRProcessor``:
         # ``resolved_ip`` is the address ``check_ssrf_target_sync`` already
         # approved, and every outbound call on this backend reuses it instead
@@ -289,9 +278,24 @@ class PromptedGroundedOCR:
         self._raster_cache: dict[
             tuple[str, int, int, int, int], list[tuple[str, int, int]]
         ] = {}
+        self._subset_raster_cache: dict[
+            tuple[str, int, int, int, int, str], list[tuple[str, int, int]]
+        ] = {}
+        self._active_page_images: dict[str, list[tuple[str, int, int]]] = {}
 
-    async def _get_page_images(self, input_path: str) -> list[tuple[str, int, int]]:
-        """Rasterize ``input_path`` once per (path, stat, settings) tuple.
+    @property
+    def effective_concurrency(self) -> int:
+        """Bounded concurrency, clamping loopback/LAN endpoints to 1 when enabled."""
+        return resolve_effective_concurrency(
+            self.api_base,
+            self.concurrency,
+            clamp_local=self.clamp_local_concurrency,
+        )
+
+    async def _get_page_images(
+        self, input_path: str, pages: str | None = None
+    ) -> list[tuple[str, int, int]]:
+        """Rasterize ``input_path`` once per (path, stat, settings[, pages]) tuple.
 
         Shared by :meth:`ocr_document` and :meth:`ocr_crop` so the repair
         loop reuses the main-pass rasterization instead of re-opening the
@@ -302,18 +306,56 @@ class PromptedGroundedOCR:
             stat_key = (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
             stat_key = (-1, -1)
-        key = (input_path, stat_key[0], stat_key[1], self.max_image_dim, self.dpi)
-        cached = self._raster_cache.get(key)
-        if cached is not None:
-            return cached
-        page_imgs = await asyncio.to_thread(
-            _rasterize_to_jpeg_pages,
+        pages_key = pages.strip() if pages and pages.strip() else None
+        base_key = (
             input_path,
+            stat_key[0],
+            stat_key[1],
             self.max_image_dim,
             self.dpi,
         )
-        self._raster_cache[key] = page_imgs
+        if pages_key is None:
+            cached = self._raster_cache.get(base_key)
+        else:
+            cached = self._subset_raster_cache.get((*base_key, pages_key))
+        if cached is not None:
+            return cached
+        raster_sig = inspect.signature(_rasterize_to_jpeg_pages)
+        accepts_pages = "pages" in raster_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in raster_sig.parameters.values()
+        )
+        if pages_key is not None and accepts_pages:
+            page_imgs = await asyncio.to_thread(
+                _rasterize_to_jpeg_pages,
+                input_path,
+                self.max_image_dim,
+                self.dpi,
+                pages=pages_key,
+            )
+        else:
+            page_imgs = await asyncio.to_thread(
+                _rasterize_to_jpeg_pages,
+                input_path,
+                self.max_image_dim,
+                self.dpi,
+            )
+        if pages_key is None:
+            self._raster_cache[base_key] = page_imgs
+        else:
+            self._subset_raster_cache[(*base_key, pages_key)] = page_imgs
         return page_imgs
+
+    async def _load_page_images(
+        self, pdf_path: str, pages: str | None
+    ) -> list[tuple[str, int, int]]:
+        pages_spec = pages.strip() if pages and pages.strip() else None
+        if (
+            pages_spec is not None
+            and "pages" in inspect.signature(self._get_page_images).parameters
+        ):
+            return await self._get_page_images(pdf_path, pages=pages_spec)
+        return await self._get_page_images(pdf_path)
 
     async def ensure_model_loaded(self) -> None:
         """Pre-flight check that ``self.model`` is loaded on the server.
@@ -350,6 +392,7 @@ class PromptedGroundedOCR:
         ownership rule :class:`~omniscribe.core.ocr.processor.OCRProcessor`
         follows. Idempotent: a second call is a no-op.
         """
+        self._active_page_images.clear()
         pinned = getattr(self, "_pinned_http_client", None)
         if pinned is not None:
             self._pinned_http_client = None
@@ -381,7 +424,14 @@ class PromptedGroundedOCR:
         populated by :meth:`ocr_document`, so repair no longer
         re-rasterizes the full PDF per repaired block.
         """
-        page_imgs = await self._get_page_images(input_path)
+        page_imgs = self._active_page_images.get(input_path)
+        if (
+            page_imgs is None
+            or page_index < 0
+            or page_index >= len(page_imgs)
+            or not page_imgs[page_index][0]
+        ):
+            page_imgs = await self._get_page_images(input_path)
         if page_index < 0 or page_index >= len(page_imgs):
             raise ValueError(
                 f"page_index {page_index} out of range "
@@ -434,8 +484,11 @@ class PromptedGroundedOCR:
                     timeout=self.timeout_s,
                     http_client=self._pinned_http_client,
                     system_prompt=(
-                        GROUNDED_OCR_SYSTEM_MESSAGE
-                        if _model_supports_system_role(self.model)
+                        self.profile.system_prompt
+                        if (
+                            self.profile.system_prompt is not None
+                            and _model_supports_system_role(self.model)
+                        )
                         else None
                     ),
                     messages=[
@@ -457,7 +510,8 @@ class PromptedGroundedOCR:
                 return text
             except Exception as e:
                 last_exc = e
-                await self.circuit_breaker.record_failure()
+                if not is_context_overflow_error(e):
+                    await self.circuit_breaker.record_failure()
                 if not is_transient_error(e):
                     break
                 if attempt < self.max_retries:
@@ -477,6 +531,196 @@ class PromptedGroundedOCR:
             raise RuntimeError("Exhausted retries without exception")
         raise last_exc
 
+    async def _apply_preprocessing(
+        self,
+        page_imgs: list[tuple[str, int, int]],
+        page_indices: list[int],
+        preprocessing_options: PagePreprocessingOptions | None,
+    ) -> tuple[list[tuple[str, int, int]], dict[int, dict[str, object]] | None]:
+        """Run optional page preprocessing on selected pages before VLM calls."""
+        if (
+            self.page_preprocessor is None
+            or preprocessing_options is None
+            or not preprocessing_options.enabled
+        ):
+            return page_imgs, None
+
+        import base64
+        import io
+
+        from PIL import Image
+
+        selected_map = {idx: page_imgs[idx][0] for idx in page_indices}
+        result = await asyncio.to_thread(
+            self.page_preprocessor.preprocess, selected_map, preprocessing_options
+        )
+        updated = list(page_imgs)
+
+        def _measure_updated() -> None:
+            for idx, new_b64 in result.images.items():
+                if idx < 0 or idx >= len(updated):
+                    continue
+                if new_b64 == updated[idx][0]:
+                    continue
+                try:
+                    with Image.open(io.BytesIO(base64.b64decode(new_b64))) as img:
+                        updated[idx] = (new_b64, img.width, img.height)
+                except Exception:
+                    updated[idx] = (new_b64, updated[idx][1], updated[idx][2])
+
+        await asyncio.to_thread(_measure_updated)
+        return updated, (result.metadata or None)
+
+    async def _ocr_page_tiled(
+        self,
+        b64: str,
+        page_idx: int,
+        cancel_check: CancelCheck | None = None,
+    ) -> list[GroundedBlock]:
+        """Split a dense/overflowing page into overlapping horizontal bands and merge."""
+        tiles = await asyncio.to_thread(
+            split_page_into_tiles,
+            b64,
+            num_tiles=self.tile_count,
+            overlap=self.tile_overlap,
+        )
+        if not tiles:
+            return []
+
+        merged: list[GroundedBlock] = []
+        for tile in tiles:
+            if cancel_check is not None and cancel_check():
+                raise OCRCancelled(
+                    f"Grounded OCR cancelled during tiled recovery on page {page_idx + 1}."
+                )
+            tile_text = (await self._call_with_retry(tile.image_b64)).strip()
+            tile_blocks = parse_grounded_output(
+                tile_text, page_idx, tile.width, tile.height, profile=self.profile
+            )
+            merged.extend(remap_tile_blocks(tile_blocks, tile))
+        return deduplicate_tile_blocks(merged)
+
+    async def _recover_blocks_if_needed(
+        self,
+        *,
+        page_idx: int,
+        b64: str,
+        w: int,
+        h: int,
+        raw_text: str,
+        blocks: list[GroundedBlock],
+        cancel_check: CancelCheck | None,
+    ) -> list[GroundedBlock]:
+        """Run Tier-2 truncation tiling and Tier-1 non-blank JSON fallback retry."""
+        if not self.enable_adaptive_recovery:
+            return blocks
+
+        # Tier 2: mid-stream truncation on dense pages -> overlapping band tiling.
+        if is_truncated_response(raw_text, blocks, max_tokens=self.max_tokens):
+            logger.warning(
+                "Detected truncated grounded output on page %d (%d blocks); "
+                "retrying via %d-band tiling.",
+                page_idx,
+                len(blocks),
+                self.tile_count,
+            )
+            try:
+                tiled_blocks = await self._ocr_page_tiled(b64, page_idx, cancel_check)
+                if len(tiled_blocks) > len(blocks):
+                    blocks = tiled_blocks
+            except (CircuitOpenError, OCRCancelled, LLMBalanceError):
+                raise
+            except Exception as tile_exc:
+                logger.warning(
+                    "Tiled recovery failed on page %d; keeping partial blocks: %s",
+                    page_idx,
+                    tile_exc,
+                )
+
+        # Tier 1: unparseable / empty response on an ink-bearing page -> corrective JSON retry.
+        if not blocks and await asyncio.to_thread(is_page_non_blank, b64):
+            if cancel_check is not None and cancel_check():
+                raise OCRCancelled(
+                    f"Grounded OCR cancelled before retry on page {page_idx + 1}."
+                )
+            logger.info(
+                "Empty/unparseable grounded response on non-blank page %d; "
+                "retrying with corrective fallback prompt.",
+                page_idx,
+            )
+            try:
+                retry_text = (
+                    await self._call_with_retry(
+                        b64,
+                        prompt=FALLBACK_JSON_RECOVERY_PROMPT,
+                        temperature=min(TEMPERATURE_GROUNDED + 0.1, 0.3),
+                    )
+                ).strip()
+                blocks = parse_grounded_output(
+                    retry_text, page_idx, w, h, profile=GENERIC_JSON_PROFILE
+                )
+            except (CircuitOpenError, OCRCancelled, LLMBalanceError):
+                raise
+            except Exception as retry_exc:
+                logger.warning(
+                    "Corrective retry failed on page %d: %s", page_idx, retry_exc
+                )
+        return blocks
+
+    async def _ocr_single_page(
+        self,
+        page_idx: int,
+        b64: str,
+        w: int,
+        h: int,
+        cancel_check: CancelCheck | None = None,
+    ) -> list[GroundedBlock]:
+        """Run grounded OCR for one page with adaptive overflow/truncation/malformed recovery."""
+        if self.replay_responses is not None:
+            if page_idx not in self.replay_responses:
+                raise RuntimeError(
+                    f"No replayed grounded response for page_index={page_idx}"
+                )
+            raw_text = self.replay_responses[page_idx].strip()
+        else:
+            try:
+                raw_text = (await self._call_with_retry(b64)).strip()
+            except (CircuitOpenError, OCRCancelled, LLMBalanceError):
+                raise
+            except Exception as exc:
+                if self.enable_adaptive_recovery and is_context_overflow_error(exc):
+                    logger.warning(
+                        "Context overflow on page %d (%s); retrying via %d-band tiling.",
+                        page_idx,
+                        exc,
+                        self.tile_count,
+                    )
+                    blocks = await self._ocr_page_tiled(b64, page_idx, cancel_check)
+                    if any(b.label in ("image", "figure") for b in blocks):
+                        await asyncio.to_thread(
+                            _extract_grounded_crops, b64, blocks, w, h
+                        )
+                    return blocks
+                raise
+
+        if self.response_recorder is not None:
+            self.response_recorder(page_idx, raw_text, w, h)
+
+        blocks = parse_grounded_output(raw_text, page_idx, w, h, profile=self.profile)
+        blocks = await self._recover_blocks_if_needed(
+            page_idx=page_idx,
+            b64=b64,
+            w=w,
+            h=h,
+            raw_text=raw_text,
+            blocks=blocks,
+            cancel_check=cancel_check,
+        )
+
+        if any(b.label in ("image", "figure") for b in blocks):
+            await asyncio.to_thread(_extract_grounded_crops, b64, blocks, w, h)
+        return blocks
+
     async def ocr_document(
         self,
         pdf_path: str,
@@ -484,13 +728,12 @@ class PromptedGroundedOCR:
         on_warning: WarningCallback | None = None,
         *,
         pages: str | None = None,
+        cancel_check: CancelCheck | None = None,
+        preprocessing_options: PagePreprocessingOptions | None = None,
+        on_page_complete: PageCompleteCallback | None = None,
     ) -> GroundedResponse:
         # 1. Rasterize every page, remembering dimensions.
-        # Offloaded to a worker thread — fitz.open / get_pixmap are blocking
-        # CPU+IO work that would otherwise stall the event loop. The result
-        # is cached on the instance (audit P2-9) so the repair loop's
-        # ``ocr_crop`` reuses it.
-        page_imgs = await self._get_page_images(pdf_path)
+        page_imgs = await self._load_page_images(pdf_path, pages)
         from omniscribe.core.pdf.page_range import parse_page_range_with_total
 
         page_indices = (
@@ -501,9 +744,13 @@ class PromptedGroundedOCR:
         if not page_indices:
             raise ValueError("The selected page range contains no document pages.")
 
-        # 2. Call the VLM per page, streaming progress and isolating failures
-        # so one bad page doesn't tank a multi-page document.
-        sem = asyncio.Semaphore(max(1, self.concurrency))
+        page_imgs, page_metadata = await self._apply_preprocessing(
+            page_imgs, page_indices, preprocessing_options
+        )
+        self._active_page_images[pdf_path] = page_imgs
+
+        # 2. Call the VLM per page, streaming progress & page blocks as each completes.
+        sem = asyncio.Semaphore(self.effective_concurrency)
         total_pages = len(page_indices)
 
         async def run_one(
@@ -511,26 +758,18 @@ class PromptedGroundedOCR:
         ) -> tuple[int, list[GroundedBlock], BaseException | None]:
             b64, w, h = page_imgs[page_idx]
             async with sem:
+                if cancel_check is not None and cancel_check():
+                    raise OCRCancelled(
+                        f"Grounded OCR cancelled before page {page_idx + 1}."
+                    )
                 try:
-                    text = await self._call_with_retry(b64)
-                    text = text.strip()
-                    blocks = _parse_grounded_json(text, page_idx, w, h)
-
-                    if any(b.label in ("image", "figure") for b in blocks):
-                        await asyncio.to_thread(
-                            _extract_grounded_crops, b64, blocks, w, h
-                        )
-
+                    blocks = await self._ocr_single_page(
+                        page_idx, b64, w, h, cancel_check
+                    )
                     return page_idx, blocks, None
                 except (CircuitOpenError, OCRCancelled, LLMBalanceError):
                     raise
                 except Exception as e:
-                    # Per-page isolation: log the failure and return zero
-                    # blocks for this page so surviving pages still land in
-                    # the output. The exception is bubbled up via the
-                    # 3-tuple so the caller can surface it (e.g. via the
-                    # pipeline's `on_warning` and the response's
-                    # `failed_pages`).
                     logger.warning(
                         f"grounded OCR failed for page {page_idx}: "
                         f"{type(e).__name__}: {e}"
@@ -559,12 +798,9 @@ class PromptedGroundedOCR:
                     failed_pages.append(page_idx)
                     if on_warning is not None:
                         await on_warning(page_idx, page_error)
+                elif on_page_complete is not None:
+                    await on_page_complete(page_idx, blocks)
         finally:
-            # Audit M-domain 5: cancellation must be awaited. The
-            # previous loop only called ``task.cancel()``; the
-            # gather() now lets pending tasks actually wind down so
-            # the event loop doesn't log
-            # "Task was destroyed but it is pending" on shutdown.
             for t in tasks:
                 if not t.done():
                     t.cancel()
@@ -578,6 +814,8 @@ class PromptedGroundedOCR:
             blocks=flat_blocks,
             page_sizes=[(w, h) for (_, w, h) in page_imgs],
             failed_pages=failed_pages,
+            page_images={idx: page_imgs[idx][0] for idx in page_indices},
+            page_metadata=page_metadata,
         )
 
 

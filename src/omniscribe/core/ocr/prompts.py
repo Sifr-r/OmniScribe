@@ -66,23 +66,33 @@ _MODELS_WITHOUT_SYSTEM_ROLE = frozenset(
 )
 
 
+_SINGLE_TURN_OCR_SUBSTRINGS = (
+    "olmocr",
+    "deepseek-ocr",
+    "deepseek_ocr",
+    "lightonocr",
+    "lighton-ocr",
+    "lighton_ocr",
+)
+
+
 def model_supports_system_role(model_name: str | None) -> bool:
     """Return True when the configured model can safely receive a system message.
 
-    Some models (notably OlmOCR-2) were RL-trained on a single
-    user-role turn with the canonical OlmOCR prompt body. Adding a
-    system role on top of that shifts the input distribution and
-    causes LM Studio to misbehave on the crop / handwriting /
-    dual-engine paths. Detection is intentionally conservative:
-    only models that have *demonstrated* the issue are excluded
-    from system messages. Unknown / unrecognized model names
-    default to ``True`` so we don't accidentally disable system
-    messages for new models we haven't seen.
+    Some specialized OCR VLMs (OlmOCR-2, DeepSeek-OCR / DeepSeek-OCR-2,
+    LightOnOCR-2) were trained on single-turn user prompts without a system
+    role. Adding a system role shifts the input distribution and can trigger
+    server errors or malformed grounding tags. Detection is intentionally
+    conservative: only model families that expect single-turn prompts are
+    excluded; unknown model names default to ``True``.
     """
     if not model_name:
         return True
     name = model_name.lower()
-    return "olmocr" not in name and name not in _MODELS_WITHOUT_SYSTEM_ROLE
+    return (
+        not any(token in name for token in _SINGLE_TURN_OCR_SUBSTRINGS)
+        and name not in _MODELS_WITHOUT_SYSTEM_ROLE
+    )
 
 
 # Canonical OlmOCR-2 prompt (the model was RL-trained on this exact string).

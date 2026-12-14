@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf as fitz  # PyMuPDF
-from PIL import Image, ImageSequence
+from PIL import Image, ImageOps, ImageSequence
 
 from omniscribe.core.document import BBox
 from omniscribe.core.pdf.rasterizer import (
@@ -536,10 +536,18 @@ def _embed_from_image_input(
     new_doc = fitz.open()
     try:
         with Image.open(image_path) as src:
+            total_frames = getattr(src, "n_frames", 1)
             for page_num, frame in enumerate(ImageSequence.Iterator(src)):
                 if selected is not None and page_num not in selected:
                     continue
-                img = frame.convert("RGB")
+                if total_frames == 1:
+                    try:
+                        oriented = ImageOps.exif_transpose(src)
+                    except Exception:
+                        oriented = frame
+                    img = oriented.convert("RGB")
+                else:
+                    img = frame.convert("RGB")
                 width, height = float(img.width), float(img.height)
 
                 buf = io.BytesIO()

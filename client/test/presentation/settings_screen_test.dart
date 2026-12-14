@@ -154,12 +154,9 @@ void main() {
     // ProcessSettings.defaultSettings(), so every field the screen does not
     // edit went back to the wire as a hardcoded default and silently
     // overwrote the server value.
-    expect(update.refine, isNull);
-    expect(update.dualEngine, isNull);
-    expect(update.selfCorrection, isNull);
     expect(update.spellcheck, isNull);
     expect(update.pipelineMode, isNull);
-    expect(update.denseMode, isNull);
+    expect(update.groundedProfile, isNull);
     expect(update.documentProcessors, isNull);
   });
 
@@ -208,7 +205,6 @@ void main() {
     final update = savedPayload(tester);
     expect(update.dpi, 300);
     expect(update.concurrency, 7);
-    expect(update.denseThreshold, 42);
     expect(update.maxImageDim, 1536);
   });
 

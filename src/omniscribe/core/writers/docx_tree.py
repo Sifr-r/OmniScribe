@@ -18,7 +18,7 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.shared import Inches, Pt, RGBColor
 
 from omniscribe.core.block_tree import block_type_str
-from omniscribe.core.writers._guard import TableDedup
+from omniscribe.core.writers._guard import TableDedup, sanitize_xml_text
 from omniscribe.core.writers.exporter_base import BaseDocumentExporter
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ def _render_section_header(
     rendered_tables: TableDedup | None = None,
 ) -> None:
     level = max(1, min(6, getattr(node, "level", 1) or 1))
-    h = doc.add_heading(node.text, level=level)
+    h = doc.add_heading(sanitize_xml_text(node.text), level=level)
     h.paragraph_format.space_before = Pt(12)
     h.paragraph_format.space_after = Pt(6)
 
@@ -81,7 +81,7 @@ def _render_list_item(
     rendered_tables: TableDedup | None = None,
 ) -> None:
     style_name = "List Bullet" if getattr(node, "level", 0) == 0 else "List Bullet 2"
-    p = doc.add_paragraph(node.text, style=style_name)
+    p = doc.add_paragraph(sanitize_xml_text(node.text), style=style_name)
     p.paragraph_format.space_after = Pt(3)
 
 
@@ -91,7 +91,7 @@ def _render_code(
     rendered_tables: TableDedup | None = None,
 ) -> None:
     p = doc.add_paragraph()
-    run = p.add_run(node.text)
+    run = p.add_run(sanitize_xml_text(node.text))
     run.font.name = "Courier New"
     run.font.size = Pt(10)
 
@@ -103,7 +103,8 @@ def _render_equation(
 ) -> None:
     p = doc.add_paragraph()
     p.alignment = 1  # CENTER
-    run = p.add_run("$ " + node.text + " $")
+    latex = sanitize_xml_text(getattr(node, "latex", None) or getattr(node, "text", ""))
+    run = p.add_run("$ " + latex + " $")
     run.italic = True
 
 
@@ -113,15 +114,21 @@ def _render_figure(
     rendered_tables: TableDedup | None = None,
 ) -> None:
     metadata = getattr(node, "metadata", {}) or {}
-    if metadata.get("image_bytes"):
+    image_bytes = getattr(node, "image_bytes", None) or metadata.get("image_bytes")
+    if image_bytes:
         p = doc.add_paragraph()
         run = p.add_run()
         try:
-            run.add_picture(io.BytesIO(metadata["image_bytes"]), width=Inches(5.5))
+            run.add_picture(io.BytesIO(image_bytes), width=Inches(5.5))
         except Exception as exc:
             _LOGGER.warning("Failed to embed figure image: %s", exc)
-    if getattr(node, "text", ""):
-        cap = doc.add_paragraph(node.text)
+    caption = sanitize_xml_text(
+        getattr(node, "caption", None)
+        or metadata.get("caption", "")
+        or getattr(node, "text", "")
+    )
+    if caption:
+        cap = doc.add_paragraph(caption)
         for r in cap.runs:
             r.italic = True
             r.font.size = Pt(10)
@@ -135,9 +142,9 @@ def _render_key_value(
 ) -> None:
     metadata = getattr(node, "metadata", {}) or {}
     p = doc.add_paragraph()
-    run = p.add_run(metadata.get("key", "") + ": ")
+    run = p.add_run(sanitize_xml_text(str(metadata.get("key", ""))) + ": ")
     run.bold = True
-    p.add_run(getattr(node, "text", ""))
+    p.add_run(sanitize_xml_text(getattr(node, "text", "")))
 
 
 def _render_table_block(
@@ -150,7 +157,7 @@ def _render_table_block(
     if hasattr(node, "cells") and getattr(node, "cells", None):
         _render_table(doc, cast("TableNode", node))
     elif hasattr(node, "text") and node.text:
-        p = doc.add_paragraph(node.text)
+        p = doc.add_paragraph(sanitize_xml_text(node.text))
         p.paragraph_format.space_after = Pt(6)
 
 
@@ -164,11 +171,11 @@ def _render_paragraph(
     p.paragraph_format.line_spacing = 1.15
     spans = getattr(node, "spans", None)
     if not spans:
-        p.add_run(getattr(node, "text", ""))
+        p.add_run(sanitize_xml_text(getattr(node, "text", "")))
         return
 
     for sp in spans:
-        run = p.add_run(sp.text)
+        run = p.add_run(sanitize_xml_text(sp.text))
         if getattr(sp, "bold", False):
             run.bold = True
         if getattr(sp, "italic", False):
@@ -213,6 +220,10 @@ def _render_block(
         _render_table(doc, cast("TableNode", node))
         return
     if not hasattr(node, "block_type"):
+        if hasattr(node, "image_bytes") and hasattr(node, "caption"):
+            _render_figure(doc, node, rendered_tables)
+        elif hasattr(node, "latex"):
+            _render_equation(doc, node, rendered_tables)
         return
     bt = block_type_str(node.block_type)
     renderer = _RENDER_DISPATCH.get(bt, _render_paragraph)
@@ -222,7 +233,7 @@ def _render_block(
 def _render_table(doc: Any, table_node: TableNode | BlockNode | Any) -> None:
     cells = getattr(table_node, "cells", None)
     if not cells or not isinstance(cells, (list, tuple)):
-        text = getattr(table_node, "text", "")
+        text = sanitize_xml_text(getattr(table_node, "text", ""))
         if text:
             p = doc.add_paragraph(text)
             p.paragraph_format.space_after = Pt(6)
@@ -238,7 +249,7 @@ def _render_table(doc: Any, table_node: TableNode | BlockNode | Any) -> None:
         )
 
     if num_rows <= 0 or num_cols <= 0:
-        text = getattr(table_node, "text", "")
+        text = sanitize_xml_text(getattr(table_node, "text", ""))
         if text:
             p = doc.add_paragraph(text)
             p.paragraph_format.space_after = Pt(6)
@@ -256,8 +267,10 @@ def _render_table(doc: Any, table_node: TableNode | BlockNode | Any) -> None:
             if r_idx >= rows or c_idx >= cols:
                 continue
             cell = table.cell(r_idx, c_idx)
-            cell_text = getattr(
-                cell_node, "text", str(cell_node) if cell_node is not None else ""
+            cell_text = sanitize_xml_text(
+                getattr(
+                    cell_node, "text", str(cell_node) if cell_node is not None else ""
+                )
             )
             cell.text = cell_text
             for paragraph in cell.paragraphs:

@@ -10,7 +10,7 @@ from omniscribe.config import (
 
 
 def test_default_grounded_model_constant(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert DEFAULT_GROUNDED_MODEL == "qwen/qwen3-vl-8b"
+    assert DEFAULT_GROUNDED_MODEL == "datalab-to/chandra-ocr-2"
     assert (
         RuntimeSettings.model_fields["grounded_model"].default == DEFAULT_GROUNDED_MODEL
     )

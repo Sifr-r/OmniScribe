@@ -76,6 +76,7 @@ class TestCallerCoverage:
     """
 
     @pytest.fixture(scope="class")
+    @classmethod
     def source_uses(cls) -> dict[str, list[str]]:
         root = Path("src")
         uses: dict[str, list[str]] = {name: [] for name in __all__}

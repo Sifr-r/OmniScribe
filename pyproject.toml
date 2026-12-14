@@ -13,7 +13,7 @@ license = { file = "LICENSE" }
 authors = [
     { name = "Ahnaf An Nafee", email = "ahnafnafee@gmail.com" },
 ]
-keywords = ["ocr", "pdf", "vision", "llm", "olmocr", "surya", "omniscribe"]
+keywords = ["ocr", "pdf", "vision", "llm", "vlm", "chandra", "grounded-ocr", "omniscribe"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: MIT License",
@@ -31,18 +31,7 @@ dependencies = [
     "pymupdf>=1.26.7,<2",  # AGPL-3.0; see THIRD_PARTY_LICENSES.md
     "python-dotenv>=1.2.1",
     "tqdm>=4.70.0",
-    "surya-ocr>=0.22.1",
-    # Bounded majors (audit backlog): a torch 3.x or torchvision 1.x
-    # release could break surya's model layer without warning.
-    "torch>=2.0.0,<3",
-    "torchvision>=0.15.0,<1",
     "httpx>=0.28.1",
-    # `requests` is intentionally NOT a base dep: surya-ocr ≥ 0.22
-    # declares `requests<3,>=2.28.0` itself, so the runtime tree
-    # pulls it in transitively. The only direct importer in this
-    # repo is `scripts/ingest_lexicon.py` (a dev-only ingestion
-    # helper), which is satisfied by the `requests` entry in
-    # [dependency-groups] `dev` below.
     "pyspellchecker>=0.9.1",
     "python-docx>=1.1.0",
     "redis>=8.1.0",
@@ -102,15 +91,17 @@ lexicon = [
     "sentence-transformers>=6.1.0",
 ]
 
-# TrOCR specialist (handwriting OCR). Adds transformers + sentencepiece.
+# TrOCR specialist (handwriting OCR). Adds torch + transformers + sentencepiece.
 trocr = [
+    "torch>=2.0.0,<3",
     "transformers>=5.15.1",
     "sentencepiece>=0.2.0",
     "safetensors>=0.4.0",
 ]
 
-# NLLB-200 fast translation fallback. Reuses transformers + sentencepiece.
+# NLLB-200 fast translation fallback. Reuses torch + transformers + sentencepiece.
 nllb = [
+    "torch>=2.0.0,<3",
     "transformers>=5.15.1",
     "sentencepiece>=0.2.0",
 ]
@@ -199,16 +190,8 @@ dev = [
 ]
 
 [tool.uv]
-# Surya 0.22.1 still declares Pillow <11. Override its stale cap to retain
-# native AVIF decoding and the security fixes in Pillow 13; Python >=3.11
-# matches our supported floor. Revisit when Surya relaxes its metadata.
 override-dependencies = [
-    "pillow>=13.0.0",
     "httpx2>=2.12.0",  # CVE-2026-84378/9/80/1/2 (Trivy 0.69.3). langsmith's `httpx2<3,>=2` allows this.
-    # Surya's filelock <4 cap excludes the fixes for CVE-2026-112940,
-    # CVE-2026-112913 and CVE-2026-112907. Its FileLock context manager
-    # and the Hugging Face/Torch lock APIs remain compatible with 4.x.
-    "filelock>=4.2.1,<5",
 ]
 
 [tool.pytest.ini_options]
@@ -216,12 +199,9 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
-    "slow: loads Surya models (~5s first run) — skip with '-m \"not slow\"'",
+    "slow: longer integration tests — skip with '-m \"not slow\"'",
     # OCR quality trust layer dataset-driven regression tests.
     "slow_dataset: opt-in dataset regression tests — run via nightly workflow",
-]
-filterwarnings = [
-    "ignore::pydantic.PydanticDeprecatedSince20:surya.*",
 ]
 
 # OCR quality trust layer workspace defaults. Mirrors the field defaults
@@ -314,7 +294,6 @@ max-complexity = 15
 "src/omniscribe/plugins/ocr/routes.py" = ["B904"]
 # Pre-existing legacy functions exceeding cyclomatic complexity 15.
 # Targeted for decomposition in upcoming sprints.
-"src/omniscribe/core/aligner.py" = ["C901"]
 "src/omniscribe/core/chunking/chunker.py" = ["C901"]
 "src/omniscribe/core/chunking/taxonomy.py" = ["C901"]
 "src/omniscribe/core/glossary_sources/encoding.py" = ["C901"]
@@ -327,8 +306,6 @@ max-complexity = 15
 "src/omniscribe/core/readers/pdf_renderer.py" = ["C901"]
 "src/omniscribe/core/translate/config.py" = ["C901"]
 "src/omniscribe/core/translate/nodes.py" = ["C901"]
-"src/omniscribe/core/workflows/stages/ocr.py" = ["C901"]
-"src/omniscribe/core/workflows/stages/refine.py" = ["C901"]
 "src/omniscribe/core/writers/html.py" = ["C901"]
 "src/omniscribe/middleware/upload_limit.py" = ["C901"]
 "src/omniscribe/plugins/glossary/routes.py" = ["C901"]

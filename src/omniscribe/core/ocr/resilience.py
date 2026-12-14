@@ -106,7 +106,15 @@ CONTEXT_LENGTH_TERMS: Final[tuple[str, ...]] = (
     "context size",
     "context_length_exceeded",
     "context length",
+    "context_length",
     "maximum context",
+    "max context",
+    "token limit",
+    "too many tokens",
+    "exceeds the context",
+    "prompt is too long",
+    "input is too long",
+    "context window",
 )
 
 # Substrings that indicate a permanent condition — never retry these.
@@ -164,6 +172,9 @@ def is_transient_error(exc: BaseException) -> bool:
     # group but the operator-facing log message is clearer when
     # split.
     if isinstance(exc, _VALUE_ERROR_FROM_CALLER):
+        return False
+
+    if is_context_length_error(exc):
         return False
 
     # Status code: try the common attribute names. httpx.HTTPStatusError

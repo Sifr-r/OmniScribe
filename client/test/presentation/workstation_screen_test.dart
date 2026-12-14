@@ -405,7 +405,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // RightControlDock shows activeModel in the AI Engine card
-      expect(find.text('allenai/olmocr-2-7b'), findsOneWidget);
+      expect(find.text('datalab-to/chandra-ocr-2'), findsOneWidget);
     });
   });
 }

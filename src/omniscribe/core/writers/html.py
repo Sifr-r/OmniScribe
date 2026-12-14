@@ -18,6 +18,7 @@ import base64
 import html
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 from omniscribe.core.block_tree import TableNode, block_type_str
 from omniscribe.core.writers._guard import TableDedup
@@ -133,6 +134,36 @@ def _render_page(page: PageTree, rendered_table_ids: TableDedup | None = None) -
     return "\n".join(parts)
 
 
+def _escape_html_comment(text: str) -> str:
+    """Escape text embedded inside an HTML comment so ``-->`` cannot break out."""
+    escaped = html.escape(text)
+    while "--" in escaped:
+        escaped = escaped.replace("--", "-&#45;")
+    if escaped.endswith("-"):
+        escaped = escaped[:-1] + "&#45;"
+    return escaped
+
+
+_SAFE_RASTER_DATA_URI_PREFIXES = (
+    "data:image/png;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/webp;base64,",
+    "data:image/gif;base64,",
+)
+
+
+def _is_safe_image_src(url: str) -> bool:
+    """Allow only http(s) URLs with netloc or safe raster base64 data URIs."""
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered.startswith(_SAFE_RASTER_DATA_URI_PREFIXES):
+        return True
+    parsed = urlparse(cleaned)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
 def _render_block(node: BlockNode | TableNode | Any) -> str:
     if isinstance(node, TableNode):
         return _render_table(node)
@@ -142,8 +173,9 @@ def _render_block(node: BlockNode | TableNode | Any) -> str:
             return _render_table(cast("TableNode", node))
         text = getattr(node, "text", "")
         return f"<p>{html.escape(text)}</p>" if text else ""
+    escaped_block_id = html.escape(str(node.block_id), quote=True)
     data = (
-        f' data-block-id="{node.block_id}"'
+        f' data-block-id="{escaped_block_id}"'
         f' data-bbox="{",".join(f"{v:.4f}" for v in node.bbox)}"'
     )
     if node.confidence is not None:
@@ -168,28 +200,26 @@ def _render_block(node: BlockNode | TableNode | Any) -> str:
         metadata = getattr(node, "metadata", {}) or {}
         if not image_bytes and metadata.get("image_bytes"):
             image_bytes = metadata["image_bytes"]
+        node_text = node.text or ""
+        node_text_is_safe_src = _is_safe_image_src(node_text)
         if image_bytes:
             b64 = base64.b64encode(image_bytes).decode("ascii")
             img_html = f'<img src="data:image/png;base64,{b64}" alt="">'
-        elif node.text and (
-            node.text.startswith("http") or node.text.startswith("data:")
-        ):
-            img_html = f'<img src="{html.escape(node.text)}" alt="">'
+        elif node_text_is_safe_src:
+            img_html = (
+                f'<img src="{html.escape(node_text.strip(), quote=True)}" alt="">'
+            )
         caption = getattr(node, "caption", None) or metadata.get("caption", "") or ""
-        if (
-            not caption
-            and node.text
-            and not (node.text.startswith("http") or node.text.startswith("data:"))
-        ):
-            caption = node.text
+        if not caption and node_text and not node_text_is_safe_src:
+            caption = node_text
         cap = html.escape(caption)
         return f"<figure{data}>{img_html}<figcaption>{cap}</figcaption></figure>"
     if bt == "page_header":
-        return f"<!-- PageHeader={html.escape(node.text)} -->"
+        return f"<!-- PageHeader={_escape_html_comment(node.text)} -->"
     if bt == "page_footer":
-        return f"<!-- PageFooter={html.escape(node.text)} -->"
+        return f"<!-- PageFooter={_escape_html_comment(node.text)} -->"
     if bt == "page_number":
-        return f"<!-- PageNumber={html.escape(node.text)} -->"
+        return f"<!-- PageNumber={_escape_html_comment(node.text)} -->"
 
     text = _render_spans(node)
     return f"<p{data}>{text}</p>"
@@ -227,26 +257,22 @@ def _render_table(table: TableNode | BlockNode | Any) -> str:
         "cols",
         max((len(r) for r in cells if isinstance(r, (list, tuple))), default=0),
     )
-    block_id = getattr(table, "block_id", "")
+    block_id = html.escape(str(getattr(table, "block_id", "")), quote=True)
 
     rows: list[str] = []
     for r_idx, row in enumerate(cells):
         if not isinstance(row, (list, tuple)):
             continue
+        cell_tag = "th" if r_idx == 0 else "td"
         row_cells: list[str] = []
         for c in row:
-            c_id = getattr(c, "block_id", "")
+            c_id = html.escape(str(getattr(c, "block_id", "")), quote=True)
             c_text = getattr(c, "text", str(c) if c is not None else "")
             row_cells.append(
-                "<td"
+                f"<{cell_tag}"
                 + (f' data-block-id="{c_id}"' if c_id else "")
-                + f">{html.escape(c_text)}</td>"
+                + f">{html.escape(c_text)}</{cell_tag}>"
             )
-        # for header row swap td->th
-        if r_idx == 0:
-            row_cells = [
-                c.replace("<td", "<th").replace("</td>", "</th>") for c in row_cells
-            ]
         rows.append(f"<tr>{''.join(row_cells)}</tr>")
     return (
         f'<table data-block-id="{block_id}" '

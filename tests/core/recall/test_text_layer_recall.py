@@ -1,26 +1,25 @@
 """Unit tests for the PDF text-layer recall source (``core/recall/text_layer.py``).
 
-The source recovers text lines Surya missed by reading the input PDF's
-embedded text layer. These tests build real one/two-line PDFs with
-PyMuPDF so extraction, normalization, dedup, and the cap are exercised
-against genuine ``get_text("words")`` output rather than mocks.
+These tests build real one/two-line PDFs with PyMuPDF so extraction,
+normalization, dedup, caps, and GroundedEngine repair-loop verification are
+exercised against genuine ``get_text("words")`` output.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pymupdf as fitz
 import pytest
 
+from omniscribe.core.grounded.models import GroundedBlock, GroundedResponse
 from omniscribe.core.recall.text_layer import (
     PdfTextLayerRecall,
     TextLayerRecallOptions,
 )
-from omniscribe.core.workflows.hybrid import HybridEngine
-from tests.conftest import _StubOCR
-from tests.core.test_pipeline import _make_tiny_b64_image, _StubAligner, _StubPDF
-from tests.core.workflows.test_workflows_hybrid import _engine, _noop_writer
+from omniscribe.core.workflows.grounded import GroundedEngine
+from omniscribe.core.workflows.repair import RepairOptions
 
 # Page geometry for the fixture PDFs: US Letter in points. Line ``i`` sits
 # with its baseline at ``100 + 40*i`` pt, so normalized centers land near
@@ -99,15 +98,10 @@ class TestOpenAndLifecycle:
         assert src.supplement(0, []) == []
 
     def test_supplement_returns_empty_for_unopened_source(self) -> None:
-        """Pedantic review 1.9: a source with no open document contributes
-        no boxes instead of raising (fail-open contract; asserts vanish
-        under `python -O`)."""
         source = PdfTextLayerRecall()
         assert source.supplement(0, []) == []
 
     def test_supplement_inner_returns_empty_for_unopened_source(self) -> None:
-        """The -O-hardened inner guard contributes no boxes for an
-        unopened source (pedantic review 1.9)."""
         source = PdfTextLayerRecall()
         assert source._supplement_inner(0, []) == []
 
@@ -184,8 +178,6 @@ class TestSupplement:
         src = PdfTextLayerRecall()
         src.open(str(pdf))
         try:
-            # Existing boxes cover line 1 (baseline y=100 -> normalized
-            # ~0.11-0.13); line 2 (baseline 140) is the Surya miss.
             extras = src.supplement(0, [(0.05, 0.10, 0.95, 0.145)])
         finally:
             src.close()
@@ -193,7 +185,6 @@ class TestSupplement:
         x0, y0, x1, y1 = extras[0]
         assert 0.0 <= x0 < x1 <= 1.0
         assert 0.0 <= y0 < y1 <= 1.0
-        # Second-line baseline at 140pt of 792pt: center near 0.17.
         assert 0.14 < (y0 + y1) / 2 < 0.20
 
     def test_covered_lines_are_deduped(self, tmp_path: Path) -> None:
@@ -201,7 +192,6 @@ class TestSupplement:
         src = PdfTextLayerRecall()
         src.open(str(pdf))
         try:
-            # A box spanning the whole line region covers the candidate.
             extras = src.supplement(0, [(0.05, 0.05, 0.95, 0.20)])
         finally:
             src.close()
@@ -229,11 +219,8 @@ class TestSupplement:
             extras = src.supplement(0, [])
         finally:
             src.close()
-        # Five words on one extraction line collapse to one union box.
         assert len(extras) == 1
         x0, _y0, x1, _y1 = extras[0]
-        # "hello" alone spans ~0.07 of the page width; the union of all
-        # five words must be far wider than any single word.
         assert x1 - x0 > 0.18
 
     def test_cap_bounds_boxes_per_page(self, tmp_path: Path) -> None:
@@ -257,8 +244,6 @@ class TestSupplement:
         src = PdfTextLayerRecall()
         src.open(str(pdf))
         try:
-            # Two side-by-side boxes each cover well over 15% of the line:
-            # the candidate straddles and must be rejected, never merged.
             extras = src.supplement(
                 0, [(0.05, 0.10, 0.35, 0.16), (0.35, 0.10, 0.95, 0.16)]
             )
@@ -271,232 +256,65 @@ class TestSupplement:
         src = PdfTextLayerRecall()
         src.open(str(pdf))
         try:
-            src.supplement(0, [(0.05, 0.10, 0.95, 0.145)])  # 1 of 2 dropped
-            src.supplement(0, [])  # nothing dropped
+            src.supplement(0, [(0.05, 0.10, 0.95, 0.145)])
+            src.supplement(0, [])
         finally:
             src.close()
         assert src.candidates_dropped == 1
 
 
-# ---------------------------------------------------------------------------
-# HybridEngine wiring (moved from test_workflows_hybrid.py — Phase 4.2)
-# ---------------------------------------------------------------------------
+class TestGroundedTextLayerVerification:
+    """GroundedEngine extracts embedded PDF text and feeds it into QualityRepairLoop."""
 
-
-class _TLStub:
-    """Duck-typed ``PdfTextLayerRecall`` for engine-level wiring tests."""
-
-    def __init__(
-        self,
-        extras_by_page: dict[int, list[tuple[float, float, float, float]]]
-        | None = None,
-        *,
-        enabled: bool = True,
-        failing_pages: set[int] | None = None,
+    async def test_grounded_engine_passes_embedded_layer_text_to_repair_loop(
+        self, tmp_path: Path
     ) -> None:
-        self.extras_by_page = extras_by_page or {}
-        self.enabled = enabled
-        self.failing_pages = failing_pages or set()
-        self.candidates_dropped = 0
-        self.opened_with: str | None = None
-        self.closed = False
-        self.seen_references: dict[int, list] = {}
+        pdf = _build_pdf(tmp_path, [["Quarterly financial report for 2026"]])
+        crop_calls: list[tuple[int, str | None]] = []
 
-    def open(self, input_path: str) -> bool:
-        self.opened_with = input_path
-        return self.enabled
+        class _RepairableStubBackend:
+            api_base = "https://api.example.com/v1"
 
-    def close(self) -> None:
-        self.closed = True
+            async def ocr_document(
+                self, pdf_path: str, *args: Any, **kwargs: Any
+            ) -> GroundedResponse:
+                _ = (pdf_path, args, kwargs)
+                # Fluent hallucination that disagrees completely with the embedded PDF text layer.
+                return GroundedResponse(
+                    blocks=[
+                        GroundedBlock(
+                            page_index=0,
+                            bbox=[0.1, 0.1, 0.9, 0.2],
+                            text="Completely unrelated hallucinated sentence about bananas",
+                            label="text",
+                        )
+                    ],
+                    page_sizes=[(612, 792)],
+                )
 
-    def supplement(self, page_num: int, existing_boxes: list):
-        self.seen_references[page_num] = list(existing_boxes)
-        if page_num in self.failing_pages:
-            raise RuntimeError("text layer exploded")
-        return list(self.extras_by_page.get(page_num, []))
+            async def ocr_crop(
+                self,
+                pdf_path: str,
+                page_idx: int,
+                bbox: tuple[float, float, float, float],
+                *,
+                previous_text: str | None = None,
+                attempt: int = 1,
+            ) -> str:
+                _ = (pdf_path, bbox, attempt)
+                crop_calls.append((page_idx, previous_text))
+                return "Quarterly financial report for 2026"
 
-
-class TestHybridTextLayerRecall:
-    """Second box source merged after the whitespace booster."""
-
-    async def test_extras_merged_and_summary_logged(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        source = _TLStub(extras_by_page={0: [(0.1, 0.5, 0.9, 0.55)]})
-        aligner = _StubAligner(boxes_per_page=[(0.1, 0.1, 0.9, 0.2)])
-        engine = HybridEngine(
-            aligner=aligner,  # type: ignore[arg-type]
-            ocr_processor=_StubOCR(),  # type: ignore[arg-type]
-            pdf_handler=_StubPDF(),  # type: ignore[arg-type]
-            output_writer=_noop_writer,
-            text_layer_recall=source,  # type: ignore[arg-type]
-        )
-        with caplog.at_level("INFO", logger="omniscribe.core.workflows.hybrid"):
-            pages = await engine._detect_layout(
-                images_dict={0: _make_tiny_b64_image()},
-                page_nums=[0],
-                progress=None,
-                input_path="in.pdf",
-            )
-        boxes = [box for box, _text in pages[0]]
-        assert (0.1, 0.5, 0.9, 0.55) in boxes
-        assert (0.1, 0.1, 0.9, 0.2) in boxes
-        summaries = [
-            r.getMessage()
-            for r in caplog.records
-            if "Text-layer recall summary" in r.getMessage()
-        ]
-        assert summaries == [
-            "Text-layer recall summary: 1 box(es) added on 1 of 1 page(s); "
-            "0 line(s) dropped by dedup/cap"
-        ]
-        assert source.opened_with == "in.pdf"
-        assert source.closed is True
-
-    async def test_disabled_source_never_supplements_but_still_logs(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        source = _TLStub(extras_by_page={0: [(0.1, 0.5, 0.9, 0.55)]}, enabled=False)
-        aligner = _StubAligner(boxes_per_page=[(0.1, 0.1, 0.9, 0.2)])
-        engine = HybridEngine(
-            aligner=aligner,  # type: ignore[arg-type]
-            ocr_processor=_StubOCR(),  # type: ignore[arg-type]
-            pdf_handler=_StubPDF(),  # type: ignore[arg-type]
-            output_writer=_noop_writer,
-            text_layer_recall=source,  # type: ignore[arg-type]
-        )
-        with caplog.at_level("INFO", logger="omniscribe.core.workflows.hybrid"):
-            pages = await engine._detect_layout(
-                images_dict={0: _make_tiny_b64_image()},
-                page_nums=[0],
-                progress=None,
-                input_path="in.pdf",
-            )
-        # open() ran (and declined); supplement never did.
-        assert source.opened_with == "in.pdf"
-        assert source.seen_references == {}
-        assert source.closed is False
-        boxes = [box for box, _text in pages[0]]
-        assert boxes == [(0.1, 0.1, 0.9, 0.2)]
-        summaries = [
-            r.getMessage()
-            for r in caplog.records
-            if "Text-layer recall summary" in r.getMessage()
-        ]
-        assert summaries == [
-            "Text-layer recall summary: 0 box(es) added on 0 of 1 page(s); "
-            "0 line(s) dropped by dedup/cap"
-        ]
-
-    async def test_no_source_keeps_output_and_stays_silent(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        aligner = _StubAligner(boxes_per_page=[(0.1, 0.1, 0.9, 0.2)])
-        engine = _engine(aligner=aligner)
-        with caplog.at_level("INFO", logger="omniscribe.core.workflows.hybrid"):
-            pages = await engine._detect_layout(
-                images_dict={0: _make_tiny_b64_image()},
-                page_nums=[0],
-                progress=None,
-                input_path="in.pdf",
-            )
-        assert [box for box, _text in pages[0]] == [(0.1, 0.1, 0.9, 0.2)]
-        assert not [
-            r for r in caplog.records if "Text-layer recall summary" in r.getMessage()
-        ]
-
-    async def test_partial_failure_keeps_page_boxes(self) -> None:
-        source = _TLStub(extras_by_page={0: [(0.1, 0.5, 0.9, 0.55)]}, failing_pages={1})
-        aligner = _StubAligner(
-            boxes_per_page=[(0.1, 0.1, 0.9, 0.2), (0.1, 0.3, 0.9, 0.4)]
-        )
-        engine = HybridEngine(
-            aligner=aligner,  # type: ignore[arg-type]
-            ocr_processor=_StubOCR(),  # type: ignore[arg-type]
-            pdf_handler=_StubPDF(n_pages=2),  # type: ignore[arg-type]
-            output_writer=_noop_writer,
-            text_layer_recall=source,  # type: ignore[arg-type]
-        )
-        pages = await engine._detect_layout(
-            images_dict={0: _make_tiny_b64_image(), 1: _make_tiny_b64_image()},
-            page_nums=[0, 1],
-            progress=None,
-            input_path="in.pdf",
-        )
-        # Page 0 merged; page 1 failed inside supplement and kept its
-        # Surya boxes (fail-open, per page). The stub hands every page
-        # the same box list.
-        assert (0.1, 0.5, 0.9, 0.55) in [box for box, _text in pages[0]]
-        assert [box for box, _text in pages[1]] == [
-            (0.1, 0.1, 0.9, 0.2),
-            (0.1, 0.3, 0.9, 0.4),
-        ]
-
-    async def test_dedup_reference_includes_booster_extras(self) -> None:
-        class _BoosterStubTL:
-            enabled = True
-
-            def __init__(self, extra: tuple[float, float, float, float]) -> None:
-                self._extra = extra
-
-            def supplement(self, image, boxes):
-                return [self._extra]
-
-        booster_extra = (0.1, 0.02, 0.9, 0.05)
-        source = _TLStub()
-        aligner = _StubAligner(boxes_per_page=[(0.1, 0.1, 0.9, 0.2)])
-        engine = HybridEngine(
-            aligner=aligner,  # type: ignore[arg-type]
-            ocr_processor=_StubOCR(),  # type: ignore[arg-type]
-            pdf_handler=_StubPDF(),  # type: ignore[arg-type]
-            output_writer=_noop_writer,
-            recall_booster=_BoosterStubTL(booster_extra),  # type: ignore[arg-type]
-            text_layer_recall=source,  # type: ignore[arg-type]
-        )
-        await engine._detect_layout(
-            images_dict={0: _make_tiny_b64_image()},
-            page_nums=[0],
-            progress=None,
-            input_path="in.pdf",
-        )
-        # Cross-source dedup contract: the text-layer pass sees the page's
-        # boxes AFTER the whitespace booster merged its extras.
-        reference = source.seen_references[0]
-        assert booster_extra in reference
-        assert (0.1, 0.1, 0.9, 0.2) in reference
-
-    async def test_real_source_through_detect_layout(self, tmp_path) -> None:
-        # Real ``PdfTextLayerRecall`` against a real PDF: no Surya boxes,
-        # both text-layer lines must land in the detection output.
-        doc = fitz.open()
-        page = doc.new_page(width=612, height=792)
-        page.insert_text((72.0, 100.0), "First line of text", fontsize=12)
-        page.insert_text((72.0, 140.0), "Second line of text", fontsize=12)
-        pdf_path = tmp_path / "real.pdf"
-        doc.save(str(pdf_path))
-        doc.close()
-
-        class _EmptyAligner:
-            # ``_StubAligner`` cannot express zero boxes per page (an
-            # empty list falls back to its defaults).
-            def get_detected_boxes_batch(self, images):
-                return [[] for _ in images]
-
-        engine = HybridEngine(
-            aligner=_EmptyAligner(),  # type: ignore[arg-type]
-            ocr_processor=_StubOCR(),  # type: ignore[arg-type]
-            pdf_handler=_StubPDF(),  # type: ignore[arg-type]
-            output_writer=_noop_writer,
+        written: dict[int, Any] = {}
+        engine = GroundedEngine(
+            grounded_backend=_RepairableStubBackend(),
+            output_writer=lambda inp, out, pages, dpi: written.update(pages),
             text_layer_recall=PdfTextLayerRecall(),
         )
-        pages = await engine._detect_layout(
-            images_dict={0: _make_tiny_b64_image()},
-            page_nums=[0],
-            progress=None,
-            input_path=str(pdf_path),
+        result = await engine.execute(
+            str(pdf),
+            str(tmp_path / "out.pdf"),
+            repair_options=RepairOptions(enabled=True, target=0.95, max_retries=1),
         )
-        assert len(pages[0]) == 2
-        for box, _text in pages[0]:
-            # Merge boundary normalizes onto the BBox tuple contract.
-            assert isinstance(box, tuple)
-            assert all(0.0 <= v <= 1.0 for v in box)
+        assert crop_calls, "embedded layer text mismatch should trigger repair re-OCR"
+        assert result[0] == ["Quarterly financial report for 2026"]

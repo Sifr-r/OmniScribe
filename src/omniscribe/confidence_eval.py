@@ -35,7 +35,7 @@ import json
 import math
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -754,15 +754,19 @@ REPORT_SCHEMA = "omniscribe.confidence_eval_report.v1"
 
 #: Harness revision. Bumped whenever *how* a scored artifact is produced
 #: changes, so a report can be traced back to the code that produced it.
-HARNESS_VERSION = "2026-10-03.v1"
+HARNESS_VERSION = "2026-12-14.v2"
 
 #: Process status for an evaluation where every requested (path, fixture)
-#: combination was scored.
+#: combination was scored and all configured regression gates passed.
 EXIT_OK = 0
 
 #: Process status for an evaluation that was requested but left incomplete
 #: (a path raised, or a requested combination produced no record).
 EXIT_INCOMPLETE = 1
+
+#: Process status when the evaluation completed but one or more regression
+#: thresholds or baseline comparisons failed.
+EXIT_REGRESSION = 2
 
 
 def blocks_from_document_result(document: DocumentResult) -> list[tuple[BBox, str]]:
@@ -830,6 +834,8 @@ class PathResult:
     path: str
     fixture: str
     status: str  # "scored" | "failed"
+    model: str | None = None
+    profile: str | None = None
     export_source: str | None = None
     export_path: str | None = None
     document_artifact_path: str | None = None
@@ -845,12 +851,20 @@ class PathResult:
         return self.status == "scored" and self.failure is None
 
     @classmethod
-    def from_failure(cls, failure: EvaluationFailure) -> PathResult:
+    def from_failure(
+        cls,
+        failure: EvaluationFailure,
+        *,
+        model: str | None = None,
+        profile: str | None = None,
+    ) -> PathResult:
         """Build a failed record; the only kind a failure can produce."""
         return cls(
             path=failure.path,
             fixture=failure.fixture,
             status="failed",
+            model=model,
+            profile=profile,
             failure=failure,
         )
 
@@ -881,6 +895,8 @@ class PathResult:
             "path": self.path,
             "fixture": self.fixture,
             "status": self.status,
+            "model": self.model,
+            "profile": self.profile,
             "export_source": self.export_source,
             "export_path": self.export_path,
             "document_artifact_path": self.document_artifact_path,
@@ -890,6 +906,264 @@ class PathResult:
             "markdown": markdown,
             "failure": self.failure.to_dict() if self.failure is not None else None,
         }
+
+
+@dataclass(frozen=True)
+class RegressionThresholds:
+    """Absolute metric floors and baseline-delta limits for CI regression gates."""
+
+    max_cer_regression: float | None = None
+    max_wer_regression: float | None = None
+    min_recall: float | None = None
+    min_chrf: float | None = None
+    max_cer: float | None = None
+
+    def has_any(self) -> bool:
+        """True when at least one gate threshold is configured."""
+        return any(
+            value is not None
+            for value in (
+                self.max_cer_regression,
+                self.max_wer_regression,
+                self.min_recall,
+                self.min_chrf,
+                self.max_cer,
+            )
+        )
+
+    def to_dict(self) -> dict[str, float | None]:
+        return {
+            "max_cer_regression": self.max_cer_regression,
+            "max_wer_regression": self.max_wer_regression,
+            "min_recall": self.min_recall,
+            "min_chrf": self.min_chrf,
+            "max_cer": self.max_cer,
+        }
+
+
+@dataclass(frozen=True)
+class RegressionViolation:
+    """One failed metric threshold or baseline regression check."""
+
+    path: str
+    fixture: str
+    metric: str
+    actual: float
+    threshold: float
+    baseline: float | None = None
+    message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "fixture": self.fixture,
+            "metric": self.metric,
+            "actual": self.actual,
+            "threshold": self.threshold,
+            "baseline": self.baseline,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class RegressionSummary:
+    """Outcome of running regression gates over scored ``PathResult`` records."""
+
+    passed: bool
+    baseline_path: str | None = None
+    thresholds: RegressionThresholds = field(default_factory=RegressionThresholds)
+    violations: list[RegressionViolation] = field(default_factory=list)
+    checked_records: int = 0
+    matched_baseline_records: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "baseline_path": self.baseline_path,
+            "thresholds": self.thresholds.to_dict(),
+            "checked_records": self.checked_records,
+            "matched_baseline_records": self.matched_baseline_records,
+            "violations": [v.to_dict() for v in self.violations],
+        }
+
+
+def _index_baseline_records(
+    baseline_report: Mapping[str, Any] | None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Index scored baseline records by ``(path, fixture)`` and by ``fixture``."""
+    by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    by_fixture: dict[str, list[dict[str, Any]]] = {}
+    if not baseline_report:
+        return by_pair, by_fixture
+    raw_records = baseline_report.get("records")
+    if not isinstance(raw_records, list):
+        return by_pair, by_fixture
+    for item in raw_records:
+        if not isinstance(item, dict) or item.get("status") != "scored":
+            continue
+        path = item.get("path")
+        fixture = item.get("fixture")
+        if isinstance(path, str) and isinstance(fixture, str):
+            by_pair[(path, fixture)] = item
+            by_fixture.setdefault(fixture, []).append(item)
+            model = item.get("model")
+            if isinstance(model, str) and model:
+                by_pair.setdefault((model, fixture), item)
+    return by_pair, by_fixture
+
+
+def _match_baseline_record(
+    record: PathResult,
+    by_pair: Mapping[tuple[str, str], dict[str, Any]],
+    by_fixture: Mapping[str, list[dict[str, Any]]],
+) -> dict[str, Any] | None:
+    direct = by_pair.get((record.path, record.fixture))
+    if direct is not None:
+        return direct
+    if record.model:
+        by_model = by_pair.get((record.model, record.fixture))
+        if by_model is not None:
+            return by_model
+    candidates = by_fixture.get(record.fixture, [])
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _check_absolute_thresholds(
+    record: PathResult, thresholds: RegressionThresholds
+) -> list[RegressionViolation]:
+    violations: list[RegressionViolation] = []
+    if thresholds.min_recall is not None and record.confidence is not None:
+        actual = record.confidence.block_recall
+        if actual < thresholds.min_recall:
+            violations.append(
+                RegressionViolation(
+                    path=record.path,
+                    fixture=record.fixture,
+                    metric="block_recall",
+                    actual=actual,
+                    threshold=thresholds.min_recall,
+                    message=(
+                        f"block_recall {actual:.3f} < min_recall "
+                        f"{thresholds.min_recall:.3f}"
+                    ),
+                )
+            )
+    if thresholds.min_chrf is not None and record.markdown is not None:
+        actual = record.markdown.chrf
+        if actual < thresholds.min_chrf:
+            violations.append(
+                RegressionViolation(
+                    path=record.path,
+                    fixture=record.fixture,
+                    metric="chrf",
+                    actual=actual,
+                    threshold=thresholds.min_chrf,
+                    message=f"chrF {actual:.2f} < min_chrf {thresholds.min_chrf:.2f}",
+                )
+            )
+    if thresholds.max_cer is not None and record.markdown is not None:
+        actual = record.markdown.cer
+        if actual > thresholds.max_cer:
+            violations.append(
+                RegressionViolation(
+                    path=record.path,
+                    fixture=record.fixture,
+                    metric="cer",
+                    actual=actual,
+                    threshold=thresholds.max_cer,
+                    message=f"CER {actual:.3f} > max_cer {thresholds.max_cer:.3f}",
+                )
+            )
+    return violations
+
+
+def _check_baseline_deltas(
+    record: PathResult,
+    base: Mapping[str, Any],
+    thresholds: RegressionThresholds,
+) -> list[RegressionViolation]:
+    violations: list[RegressionViolation] = []
+    base_md = base.get("markdown")
+    if record.markdown is None or not isinstance(base_md, Mapping):
+        return violations
+
+    if thresholds.max_cer_regression is not None:
+        base_cer = base_md.get("cer")
+        if isinstance(base_cer, int | float):
+            allowed = float(base_cer) + thresholds.max_cer_regression
+            if record.markdown.cer > allowed + 1e-9:
+                violations.append(
+                    RegressionViolation(
+                        path=record.path,
+                        fixture=record.fixture,
+                        metric="cer",
+                        actual=record.markdown.cer,
+                        threshold=allowed,
+                        baseline=float(base_cer),
+                        message=(
+                            f"CER regressed from {float(base_cer):.3f} to "
+                            f"{record.markdown.cer:.3f} "
+                            f"(max delta +{thresholds.max_cer_regression:.3f})"
+                        ),
+                    )
+                )
+    if thresholds.max_wer_regression is not None:
+        base_wer = base_md.get("wer")
+        if isinstance(base_wer, int | float):
+            allowed = float(base_wer) + thresholds.max_wer_regression
+            if record.markdown.wer > allowed + 1e-9:
+                violations.append(
+                    RegressionViolation(
+                        path=record.path,
+                        fixture=record.fixture,
+                        metric="wer",
+                        actual=record.markdown.wer,
+                        threshold=allowed,
+                        baseline=float(base_wer),
+                        message=(
+                            f"WER regressed from {float(base_wer):.3f} to "
+                            f"{record.markdown.wer:.3f} "
+                            f"(max delta +{thresholds.max_wer_regression:.3f})"
+                        ),
+                    )
+                )
+    return violations
+
+
+def evaluate_regressions(
+    records: Sequence[PathResult],
+    *,
+    baseline_report: Mapping[str, Any] | None = None,
+    baseline_path: str | None = None,
+    thresholds: RegressionThresholds | None = None,
+) -> RegressionSummary:
+    """Evaluate absolute quality floors and baseline deltas across scored records."""
+    effective = thresholds or RegressionThresholds()
+    by_pair, by_fixture = _index_baseline_records(baseline_report)
+    violations: list[RegressionViolation] = []
+    checked = 0
+    matched_baseline = 0
+
+    for record in records:
+        if not record.scored:
+            continue
+        checked += 1
+        violations.extend(_check_absolute_thresholds(record, effective))
+        base = _match_baseline_record(record, by_pair, by_fixture)
+        if base is not None:
+            matched_baseline += 1
+            violations.extend(_check_baseline_deltas(record, base, effective))
+
+    return RegressionSummary(
+        passed=not violations,
+        baseline_path=baseline_path,
+        thresholds=effective,
+        violations=violations,
+        checked_records=checked,
+        matched_baseline_records=matched_baseline,
+    )
 
 
 @dataclass
@@ -905,6 +1179,7 @@ class EvaluationReport:
     records: list[PathResult]
     provenance: dict[str, Any] = field(default_factory=dict)
     allow_partial: bool = False
+    regression: RegressionSummary | None = None
 
     @property
     def failures(self) -> list[EvaluationFailure]:
@@ -932,22 +1207,26 @@ class EvaluationReport:
 
     @property
     def status(self) -> str:
-        """``"complete"``, ``"partial"``, or ``"incomplete"``."""
+        """``"complete"``, ``"regressed"``, ``"partial"``, or ``"incomplete"``."""
         if self.is_complete:
+            if self.regression is not None and not self.regression.passed:
+                return "regressed"
             return "complete"
         if self.records:
             return "partial"
         return "incomplete"
 
     def exit_code(self) -> int:
-        """Process status: non-zero unless every requested run was scored.
+        """Process status: non-zero on incomplete runs or failed regression gates.
 
-        ``allow_partial`` is the single opt-out, and it only changes the
-        status -- the gaps and failures stay in the report either way.
+        ``allow_partial`` is the single opt-out for incomplete runs, and it only
+        changes the status -- the gaps and failures stay in the report either way.
         """
-        if self.is_complete or self.allow_partial:
-            return EXIT_OK
-        return EXIT_INCOMPLETE
+        if not (self.is_complete or self.allow_partial):
+            return EXIT_INCOMPLETE
+        if self.regression is not None and not self.regression.passed:
+            return EXIT_REGRESSION
+        return EXIT_OK
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON document for this report."""
@@ -964,5 +1243,8 @@ class EvaluationReport:
             "records": [record.to_dict() for record in self.records],
             "failures": [failure.to_dict() for failure in self.failures],
             "missing": self.missing_combinations(),
+            "regression": (
+                self.regression.to_dict() if self.regression is not None else None
+            ),
             "provenance": dict(self.provenance),
         }

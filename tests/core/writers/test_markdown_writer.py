@@ -304,3 +304,30 @@ def test_export_document_dispatch() -> None:
 
     out2 = writer.export(doc)
     assert out2 == out
+
+
+def test_markdown_writer_hardens_fences_and_html_comments() -> None:
+    tree = DocumentTree(
+        pages=[
+            PageTree(
+                page_idx=0,
+                children=[
+                    BlockNode(
+                        block_type=BlockType.CODE,
+                        bbox=(0, 0, 1, 0.3),
+                        text="```python\nprint('nested')\n```",
+                        page_idx=0,
+                    ),
+                    BlockNode(
+                        block_type=BlockType.PAGE_HEADER,
+                        bbox=(0, 0, 1, 0.05),
+                        text="Header --> End-",
+                        page_idx=0,
+                    ),
+                ],
+            )
+        ]
+    )
+    md = render_markdown(tree)
+    assert "````\n```python\nprint('nested')\n```\n````" in md
+    assert "<!-- PageHeader: Header - -> End - -->" in md

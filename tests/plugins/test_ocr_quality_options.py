@@ -220,12 +220,9 @@ def test_invalid_quality_options_raise_naming_the_field(
 # -- bridge: the trust orchestrator is really attached -------------------------
 
 
-@pytest.mark.parametrize("pipeline_mode", ["grounded", "hybrid"])
-def test_build_pipeline_attaches_trust_orchestrator(
-    fake_aligner_module: object, pipeline_mode: str
-) -> None:
+def test_build_pipeline_attaches_trust_orchestrator() -> None:
     request = form_request(
-        pipeline_mode=pipeline_mode,
+        pipeline_mode="grounded",
         model="some-model",
         quality_options=quality_json(
             trust={
@@ -246,19 +243,15 @@ def test_build_pipeline_attaches_trust_orchestrator(
     assert settings.any_submodule_enabled() is True
 
 
-@pytest.mark.parametrize("pipeline_mode", ["grounded", "hybrid"])
-def test_build_pipeline_without_quality_options_keeps_layer_off(
-    fake_aligner_module: object, pipeline_mode: str
-) -> None:
+def test_build_pipeline_without_quality_options_keeps_layer_off() -> None:
     """Existing behaviour: no opt-in means no orchestrator and no routing kwarg."""
     request = form_request(
-        pipeline_mode=pipeline_mode, model="some-model", quality_loop_enabled="true"
+        pipeline_mode="grounded", model="some-model", quality_loop_enabled="true"
     )
     pipeline = pipeline_bridge.build_pipeline(load_settings(), request)
     assert pipeline._engine.trust_orchestrator is None
     kwargs = pipeline_bridge.resolve_run_kwargs(load_settings(), request)
     assert "quality_routing_options" not in kwargs
-    # ``trust_model_id`` alone still does not turn the layer on.
     assert kwargs["repair_options"].enabled is True
 
 
@@ -294,17 +287,8 @@ def test_every_trust_option_reaches_the_core_settings(field: str, value: Any) ->
     assert getattr(settings, field) == value
 
 
-def test_quality_routing_is_forwarded_only_when_enabled() -> None:
+def test_grounded_ignores_legacy_quality_routing_option() -> None:
     settings = load_settings()
-    enabled = form_request(quality_options=quality_json(routing={"enabled": True}))
-    routing = pipeline_bridge.resolve_run_kwargs(settings, enabled)
-    assert routing["quality_routing_options"].enabled is True
-
-    disabled = form_request(quality_options=quality_json(routing={"enabled": False}))
-    assert "quality_routing_options" not in pipeline_bridge.resolve_run_kwargs(
-        settings, disabled
-    )
-    # Grounded runs ignore routing entirely (same rule as preprocessing_options).
     grounded = form_request(
         pipeline_mode="grounded",
         quality_options=quality_json(routing={"enabled": True}),
@@ -392,12 +376,9 @@ async def test_table_fallback_is_accepted_and_actually_runs() -> None:
 
 
 @pytest.mark.parametrize("path", ["/api/process", "/api/process/async"])
-@pytest.mark.parametrize("pipeline_mode", ["grounded", "hybrid"])
 async def test_http_quality_options_reach_the_built_pipeline(
-    fake_aligner_module: object,
     captured_pipelines: list[Any],
     path: str,
-    pipeline_mode: str,
 ) -> None:
     ctx, app = await _boot()
     try:
@@ -405,13 +386,12 @@ async def test_http_quality_options_reach_the_built_pipeline(
             response = await client.post(
                 path,
                 data={
-                    "pipeline_mode": pipeline_mode,
+                    "pipeline_mode": "grounded",
                     "quality_options": quality_json(
                         trust={
                             "calibration_enabled": True,
                             "trust_flag_threshold": 0.4,
                         },
-                        routing={"enabled": True},
                     ),
                 },
                 files=PDF_UPLOAD["files"],
@@ -449,14 +429,14 @@ async def test_http_invalid_quality_options_return_422_naming_the_field() -> Non
 
 
 async def test_http_without_quality_options_attaches_nothing(
-    fake_aligner_module: object, captured_pipelines: list[Any]
+    captured_pipelines: list[Any],
 ) -> None:
     ctx, app = await _boot()
     try:
         async with _client(app) as client:
             response = await client.post(
                 "/api/process",
-                data={"pipeline_mode": "hybrid"},
+                data={"pipeline_mode": "grounded"},
                 files=PDF_UPLOAD["files"],
             )
         assert response.status_code == 200

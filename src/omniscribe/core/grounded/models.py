@@ -25,6 +25,7 @@ from typing import Protocol, runtime_checkable
 
 ProgressCallback = Callable[[str, int, int, str], Awaitable[None]]
 WarningCallback = Callable[[int, BaseException], Awaitable[None]]
+PageCompleteCallback = Callable[[int, list["GroundedBlock"]], Awaitable[None]]
 
 
 @dataclass
@@ -41,6 +42,12 @@ class GroundedResponse:
     blocks: list[GroundedBlock]
     page_sizes: list[tuple[int, int]] = field(default_factory=list)  # (w, h) per page
     failed_pages: list[int] = field(default_factory=list)
+    # Optional base64-encoded page images keyed by 0-based page index, enabling
+    # pixel-aware TrustOrchestrator checks (watermark / length plausibility) on
+    # the grounded path without re-rasterizing the document.
+    page_images: dict[int, str] | None = None
+    # Optional per-page preprocessing diagnostics forwarded into DocumentResult.
+    page_metadata: dict[int, dict[str, object]] | None = None
 
 
 class GroundedOCRBackend(Protocol):
@@ -109,6 +116,7 @@ __all__ = [
     "GroundedBlock",
     "GroundedOCRBackend",
     "GroundedResponse",
+    "PageCompleteCallback",
     "ProgressCallback",
     "RepairableGroundedBackend",
     "WarningCallback",

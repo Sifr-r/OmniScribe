@@ -20,11 +20,11 @@ from typing import Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from omniscribe.core.document import DenseMode
+from omniscribe.core.grounded.profiles import resolve_grounded_profile
 from omniscribe.core.pdf.page_range import parse_page_range
 from omniscribe.utils.env import DISABLE_STRINGS, ENABLE_STRINGS, parse_bool
 
-PipelineMode = Literal["hybrid", "grounded"]
+PipelineMode = Literal["grounded"]
 
 _HttpJobStatus = Literal["pending", "processing", "complete", "error", "cancelled"]
 
@@ -80,14 +80,6 @@ def _parse_strict_bool(field_name: str, value: str) -> bool:
     )
 
 
-#: Frontend dense toggles ("on"/"off") are still accepted at the HTTP
-#: edge for backwards compatibility, but the aliasing now lives in
-#: the ``_parse_dense_mode`` validator below (one place, audit D14).
-_DENSE_MODE_ALIASES: dict[str, DenseMode] = {
-    "on": DenseMode.ALWAYS,
-    "off": DenseMode.NEVER,
-}
-
 _VALID_PROCESSORS = {
     "reading_order",
     "quality_analysis",
@@ -104,26 +96,6 @@ _VALID_PROCESSORS = {
 
 def _parse_bool(value: Any, default: bool = False) -> Any:
     return parse_bool(value, default=default)
-
-
-def _parse_dense_mode(value: object) -> DenseMode:
-    """Coerce an HTTP form-field string into a :class:`DenseMode`.
-
-    Accepts the canonical ``"auto" | "always" | "never"`` spellings plus
-    the legacy ``"on" / "off"`` aliases (front-end convention). Unknown
-    values fall back to :attr:`DenseMode.AUTO` rather than failing the
-    upload — the same fall-back the previous ``dense_mode_normalized``
-    property implemented.
-    """
-    if isinstance(value, DenseMode):
-        return value
-    text = str(value).strip().lower()
-    if text in _DENSE_MODE_ALIASES:
-        return _DENSE_MODE_ALIASES[text]
-    try:
-        return DenseMode(text)
-    except ValueError:
-        return DenseMode.AUTO
 
 
 class OCRTrustOptions(BaseModel):
@@ -234,14 +206,13 @@ class OCRRequest(BaseModel):
     model: str | None = None
     api_base: str | None = None
     api_key: str | None = None
-    pipeline_mode: PipelineMode = "hybrid"
-    dense_mode: DenseMode = DenseMode.AUTO
+    pipeline_mode: PipelineMode = "grounded"
+    grounded_profile: str | None = None
     spellcheck: str | None = None
     document_processors: list[str] = Field(default_factory=list)
     pages: str | None = None
     dpi: int | None = Field(default=None, ge=36, le=600)
     concurrency: int | None = Field(default=None, ge=1, le=32)
-    dense_threshold: int | None = Field(default=None, ge=1, le=10000)
     max_image_dim: int | None = Field(default=None, ge=128, le=8192)
     preprocess_pages: bool | None = None
     orientation_detection: bool = False
@@ -254,9 +225,20 @@ class OCRRequest(BaseModel):
     quality_loop_enabled: bool | None = None
     quality_target: float = Field(default=0.85, ge=0.5, le=1.0)
     quality_max_retries: int = Field(default=2, ge=0, le=5)
-    #: Trust-layer / quality-routing controls. ``None`` (the default,
-    #: including when the field is absent from the form) leaves both off.
+    #: Trust-layer controls. ``None`` (the default,
+    #: including when the field is absent from the form) leaves it off.
     quality_options: OCRQualityOptions | None = None
+
+    @field_validator("grounded_profile", mode="before")
+    @classmethod
+    def _validate_grounded_profile(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        if not cleaned or cleaned == "auto":
+            return None
+        resolve_grounded_profile(None, explicit_profile=cleaned)
+        return cleaned
 
     @field_validator("pages")
     @classmethod
@@ -303,11 +285,6 @@ class OCRRequest(BaseModel):
         if isinstance(data, str):
             return _parse_bool(data)
         return coerced
-
-    @field_validator("dense_mode", mode="before")
-    @classmethod
-    def _validate_dense_mode(cls, value: object) -> DenseMode:
-        return _parse_dense_mode(value)
 
     @field_validator("quality_options", mode="before")
     @classmethod

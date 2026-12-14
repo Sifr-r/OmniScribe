@@ -42,6 +42,10 @@ from omniscribe.core.readers.base import (
 __all__ = ["DocxReader"]
 
 
+def _escape_table_cell(cell: str) -> str:
+    return cell.replace("\n", " ").replace("|", r"\|")
+
+
 def _format_markdown_table(rows_data: list[list[str]]) -> str:
     """Format a 2D grid of strings into a markdown table representation."""
     if not rows_data or not rows_data[0]:
@@ -52,12 +56,12 @@ def _format_markdown_table(rows_data: list[list[str]]) -> str:
     # Header row
     header_row = padded[0]
     lines.append(
-        "| " + " | ".join(cell.replace("\n", " ") for cell in header_row) + " |"
+        "| " + " | ".join(_escape_table_cell(cell) for cell in header_row) + " |"
     )
     lines.append("| " + " | ".join(["---"] * col_count) + " |")
     # Body rows
     for row in padded[1:]:
-        lines.append("| " + " | ".join(cell.replace("\n", " ") for cell in row) + " |")
+        lines.append("| " + " | ".join(_escape_table_cell(cell) for cell in row) + " |")
     return "\n".join(lines)
 
 

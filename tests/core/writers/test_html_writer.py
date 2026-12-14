@@ -361,3 +361,55 @@ def test_html_writer_renders_table_in_page_reading_order():
     table_pos = html.find("<table")
     below_pos = html.find("Below table")
     assert -1 < above_pos < table_pos < below_pos
+
+
+def test_html_writer_hardens_comments_image_src_and_block_ids():
+    tree = DocumentTree(
+        pages=[
+            PageTree(
+                page_idx=0,
+                children=[
+                    BlockNode(
+                        block_type=BlockType.PAGE_HEADER,
+                        bbox=(0, 0, 1, 0.05),
+                        text='--><script>alert("xss")</script>',
+                        page_idx=0,
+                    ),
+                    BlockNode(
+                        block_type=BlockType.PAGE_FOOTER,
+                        bbox=(0, 0.95, 1, 1),
+                        text="footer--",
+                        page_idx=0,
+                    ),
+                    BlockNode(
+                        block_type=BlockType.FIGURE,
+                        bbox=(0, 0.1, 1, 0.4),
+                        text="data:image/svg+xml;base64,PHN2Zz4=",
+                        page_idx=0,
+                        block_id='fig" onclick="alert(1)',
+                    ),
+                    BlockNode(
+                        block_type=BlockType.FIGURE,
+                        bbox=(0, 0.4, 1, 0.6),
+                        text="https://example.com/chart.png",
+                        page_idx=0,
+                    ),
+                    BlockNode(
+                        block_type=BlockType.FIGURE,
+                        bbox=(0, 0.6, 1, 0.8),
+                        text="data:image/png;base64,iVBORw0KGgo=",
+                        page_idx=0,
+                    ),
+                ],
+            )
+        ]
+    )
+    rendered = render_html(tree)
+    assert "<script>" not in rendered
+    assert "-->" in rendered  # closing comment marker exists, never unescaped inside
+    assert "<!-- PageHeader=-&#45;&gt;&lt;script&gt;" in rendered
+    assert "<!-- PageFooter=footer-&#45; -->" in rendered
+    assert "data:image/svg+xml" not in rendered.split("<figcaption>")[0]
+    assert 'data-block-id="fig&quot; onclick=&quot;alert(1)"' in rendered
+    assert '<img src="https://example.com/chart.png" alt="">' in rendered
+    assert '<img src="data:image/png;base64,iVBORw0KGgo=" alt="">' in rendered

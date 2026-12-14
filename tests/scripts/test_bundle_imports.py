@@ -35,8 +35,8 @@ def test_bundle_exclusions_preserve_runtime_imports() -> None:
                 "assert all('*' not in name for name in excludes), "
                 "'PyInstaller exclusions must be explicit module names'; "
                 "sys.modules.update(dict.fromkeys(excludes)); "
-                "import omniscribe.server; import surya.detection; "
-                "import transformers.processing_utils; import transformers.modeling_utils",
+                "import omniscribe.server; import omniscribe.core.grounded; "
+                "import omniscribe.core.workflows.grounded",
             ],
             cwd=ROOT,
             env=env,

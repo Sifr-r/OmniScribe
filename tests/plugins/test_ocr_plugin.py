@@ -271,7 +271,7 @@ async def test_async_submit_status_result_and_job_list(fake_pipeline) -> None:
     try:
         async with _client(app) as client:
             submit = await client.post(
-                "/api/process/async", data={"pipeline_mode": "hybrid"}, **_upload()
+                "/api/process/async", data={"pipeline_mode": "grounded"}, **_upload()
             )
             assert submit.status_code == 202
             body = submit.json()
@@ -449,16 +449,29 @@ async def test_events_stream_replays_job_lifecycle(fake_pipeline) -> None:
 # -- config store ----------------------------------------------------------------
 
 
-async def test_config_round_trip_with_settings_write_through(fake_pipeline) -> None:
+async def test_config_round_trip_with_settings_write_through(
+    fake_pipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omniscribe.plugins.ocr.service.persist_env_key", lambda k, v: None
+    )
     ctx, app = await _boot()
     try:
         async with _client(app) as client:
             got = await client.get("/api/config")
             assert got.status_code == 200
             seeded = got.json()
-            assert seeded["pipeline_mode"] == "hybrid"
-            assert seeded["dense_mode"] == "auto"
+            assert seeded["pipeline_mode"] == "grounded"
+            assert "dense_mode" not in seeded
+            assert "grounded_profile" in seeded
             assert seeded["document_processors"] == []
+
+            profiles_res = await client.get("/api/ocr/profiles")
+            assert profiles_res.status_code == 200
+            profile_names = {p["name"] for p in profiles_res.json()["profiles"]}
+            assert {"chandra", "deepseek_ocr", "glm_ocr", "generic_json"}.issubset(
+                profile_names
+            )
 
             updated = await client.post(
                 "/api/config",
@@ -475,9 +488,21 @@ async def test_config_round_trip_with_settings_write_through(fake_pipeline) -> N
 
             alias = await client.get("/api/config/ocr")
             assert alias.json()["model"] == "new-model"
-            put = await client.put("/api/config/ocr", json={"dense_mode": "always"})
+            put = await client.put(
+                "/api/config/ocr", json={"grounded_profile": "chandra"}
+            )
             assert put.status_code == 200
-            assert put.json()["dense_mode"] == "always"
+            assert put.json()["grounded_profile"] == "chandra"
+
+            # Legacy hybrid mode is explicitly rejected on /api/config (400) and /api/process (422).
+            rejected = await client.post(
+                "/api/config", json={"pipeline_mode": "hybrid"}
+            )
+            assert rejected.status_code == 400
+            rejected_proc = await client.post(
+                "/api/process", data={"pipeline_mode": "hybrid"}, **_upload()
+            )
+            assert rejected_proc.status_code == 422
     finally:
         await ctx.dispose()
 
@@ -1080,3 +1105,50 @@ async def test_get_page_preview_fallback_when_input_path_empty_or_missing() -> N
         max_upload_mb=10,
     )
     assert await service_incomplete.get_page_preview("job-3", 0) is None
+
+
+async def test_document_page_preview_enforces_size_format_and_clean_error_cache() -> (
+    None
+):
+    from omniscribe.plugins.ocr.routes import (
+        _cleanup_all_preview_files,
+        _preview_doc_cache,
+    )
+
+    _cleanup_all_preview_files()
+    _ctx, app = await _boot(max_upload_mb=1)
+
+    try:
+        async with _client(app) as client:
+            # 1. Oversized upload -> 413
+            oversized = b"%PDF-1.4\n" + (b"0" * (1024 * 1024 + 64))
+            resp_413 = await client.post(
+                "/api/documents/preview",
+                files={"file": ("big.pdf", oversized, "application/pdf")},
+                data={"page": "0"},
+            )
+            assert resp_413.status_code == 413
+            assert len(_preview_doc_cache) == 0
+
+            # 2. Unsupported format (.svg) -> 415
+            resp_415 = await client.post(
+                "/api/documents/preview",
+                files={
+                    "file": ("evil.svg", b"<svg onload='alert(1)'/>", "image/svg+xml")
+                },
+                data={"page": "0"},
+            )
+            assert resp_415.status_code == 415
+            assert len(_preview_doc_cache) == 0
+
+            # 3. Corrupt PDF -> 400 and does NOT pollute _preview_doc_cache
+            resp_400 = await client.post(
+                "/api/documents/preview",
+                files={"file": ("bad.pdf", b"%PDF-1.4\ncorrupt", "application/pdf")},
+                data={"page": "0"},
+            )
+            assert resp_400.status_code == 400
+            assert len(_preview_doc_cache) == 0
+    finally:
+        _cleanup_all_preview_files()
+        await _ctx.dispose()

@@ -8,10 +8,13 @@ from omniscribe.core.block_tree import (
     BlockNode,
     BlockType,
     DocumentTree,
+    EquationNode,
+    FigureNode,
     PageTree,
     Span,
     TableNode,
 )
+from omniscribe.core.writers.docx import convert_markdown_to_docx
 from omniscribe.core.writers.docx_tree import convert_tree_to_docx
 
 
@@ -234,3 +237,66 @@ def test_docx_tree_writer_figure_image_failure_logs_warning(
         convert_tree_to_docx(tree)
 
     assert any("Failed to embed figure image" in rec.message for rec in caplog.records)
+
+
+def test_docx_tree_writer_embeds_figure_node_equation_and_sanitizes_xml() -> None:
+    import io
+
+    from docx import Document
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fig = FigureNode(
+        page_idx=0,
+        bbox=(0.0, 0.0, 1.0, 0.5),
+        image_bytes=png_bytes,
+        caption="Figure\x00 1: Red square\x0b",
+    )
+    eq = EquationNode(
+        page_idx=0,
+        bbox=(0.0, 0.5, 1.0, 0.6),
+        latex="x^2 + y^2 = z^2\x0c",
+    )
+    para = BlockNode(
+        block_type=BlockType.PARAGRAPH,
+        bbox=(0.0, 0.6, 1.0, 0.8),
+        text="Clean\x00 text\x0b with\tnewline\nand controls",
+        page_idx=0,
+    )
+    tree = DocumentTree(pages=[PageTree(page_idx=0, children=[fig, eq, para])])  # type: ignore[list-item]
+    stream = convert_tree_to_docx(tree)
+    doc = Document(stream)
+    assert len(doc.inline_shapes) == 1
+    joined = "\n".join(p.text for p in doc.paragraphs)
+    assert "Figure 1: Red square" in joined
+    assert "$ x^2 + y^2 = z^2 $" in joined
+    assert "Clean text with\tnewline\nand controls" in joined
+
+
+def test_docx_markdown_writer_headings_fences_escaped_pipes_and_xml_safety() -> None:
+    from docx import Document
+
+    md = (
+        "#### Level Four\n"
+        "###### Level Six\n\n"
+        "```python\n"
+        "def hi():\n"
+        "    return 'ok'\n"
+        "```\n\n"
+        "| Col A | Col B |\n"
+        "| --- | --- |\n"
+        r"| A \| B | C |" + "\n\n"
+        "Body\x00 with\x0b control"
+    )
+    doc = Document(convert_markdown_to_docx(md))
+    texts = [p.text for p in doc.paragraphs]
+    assert "Level Four" in texts
+    assert "Level Six" in texts
+    assert "def hi():\n    return 'ok'" in texts
+    assert "Body with control" in texts
+    assert len(doc.tables) == 1
+    assert doc.tables[0].cell(1, 0).text == "A | B"
+    assert doc.tables[0].cell(1, 1).text == "C"

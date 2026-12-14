@@ -16,11 +16,11 @@ from omniscribe.plugins.ocr.schemas import (
 def _frontend_form_fields() -> dict[str, str]:
     """The exact field set ``buildOcrFormData`` submits (all strings)."""
     return {
-        "model": "allenai/olmocr-2-7b",
+        "model": "datalab-to/chandra-ocr-2",
         "api_base": "http://localhost:1234/v1",
         "api_key": "lm-studio",
-        "pipeline_mode": "hybrid",
-        "dense_mode": "on",
+        "pipeline_mode": "grounded",
+        "grounded_profile": "chandra",
         "spellcheck": "en-US",
         "document_processors": "reading_order,table_extraction",
         "preprocess_pages": "true",
@@ -36,8 +36,9 @@ def _frontend_form_fields() -> dict[str, str]:
 
 def test_parses_frontend_form_data_field_set() -> None:
     request = OCRRequest(**_frontend_form_fields())  # type: ignore[arg-type]
-    assert request.model == "allenai/olmocr-2-7b"
-    assert request.pipeline_mode == "hybrid"
+    assert request.model == "datalab-to/chandra-ocr-2"
+    assert request.pipeline_mode == "grounded"
+    assert request.grounded_profile == "chandra"
     assert request.document_processors == ["reading_order", "table_extraction"]
     assert request.preprocess_pages is True
     assert request.orientation_detection is True
@@ -48,27 +49,14 @@ def test_parses_frontend_form_data_field_set() -> None:
     assert request.spellcheck == "en-US"
 
 
-def test_dense_mode_aliases_map_onto_core_spellings() -> None:
-    from omniscribe.core.document import DenseMode
-
-    # Use ``model_validate`` so the constructor's ``DenseMode`` annotation
-    # is bypassed: these values flow through the dense_mode field validator.
+def test_hybrid_pipeline_mode_and_invalid_profile_are_rejected() -> None:
+    with pytest.raises(ValidationError):
+        OCRRequest.model_validate({"pipeline_mode": "hybrid"})
+    with pytest.raises(ValidationError, match="Unknown grounded OCR profile"):
+        OCRRequest.model_validate({"grounded_profile": "does_not_exist"})
+    # "auto" normalizes to None (auto-detect from model name)
     assert (
-        OCRRequest.model_validate({"dense_mode": "on"}).dense_mode == DenseMode.ALWAYS
-    )
-    assert (
-        OCRRequest.model_validate({"dense_mode": "off"}).dense_mode == DenseMode.NEVER
-    )
-    assert (
-        OCRRequest.model_validate({"dense_mode": "auto"}).dense_mode == DenseMode.AUTO
-    )
-    assert (
-        OCRRequest.model_validate({"dense_mode": "always"}).dense_mode
-        == DenseMode.ALWAYS
-    )
-    # unknown values fall back to auto rather than failing the upload
-    assert (
-        OCRRequest.model_validate({"dense_mode": "bogus"}).dense_mode == DenseMode.AUTO
+        OCRRequest.model_validate({"grounded_profile": "auto"}).grounded_profile is None
     )
 
 

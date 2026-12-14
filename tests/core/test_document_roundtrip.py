@@ -94,32 +94,38 @@ class _RichWriter:
         self.received = document_result
 
 
-class _Aligner:
-    def get_detected_boxes_batch(self, images):
-        return [[[0.1, 0.2, 0.3, 0.4]] for _ in images]
+class _GroundedStub:
+    def __init__(self, items: list[tuple[list[float], str]]) -> None:
+        self._items = items
 
-    def align_text(self, structured, lines):
-        return [(bbox, "\n".join(lines)) for bbox, _ in structured]
+    async def ocr_document(self, pdf_path, *args, **kwargs):
+        from omniscribe.core.grounded import GroundedBlock, GroundedResponse
 
-
-class _OCR:
-    async def perform_ocr(self, image_base64, **kwargs):
-        return ["hello"]
+        return GroundedResponse(
+            blocks=[
+                GroundedBlock(page_index=0, bbox=bbox, text=text)
+                for bbox, text in self._items
+            ],
+            page_sizes=[(1000, 1000)],
+        )
 
 
 async def test_rich_writer_receives_full_document_result():
     writer = _RichWriter()
     assert isinstance(writer, DocumentResultWriter)
 
-    pipe = OCRPipeline(_Aligner(), _OCR(), writer)
-    pages_text = await pipe.run("in.pdf", "out.pdf", refine=False)
+    pipe = OCRPipeline(
+        pdf_handler=writer,
+        grounded_backend=_GroundedStub([([0.1, 0.2, 0.3, 0.4], "hello")]),
+    )
+    pages_text = await pipe.run("in.pdf", "out.pdf")
 
     assert pages_text == {0: ["hello"]}
     assert writer.received is not None
     block = writer.received.pages[0].blocks[0]
     assert block.text == "hello"
     assert block.bbox == (0.1, 0.2, 0.3, 0.4)
-    assert block.source_processor == "hybrid"
+    assert block.source_processor == "grounded"
     assert block.reading_order == 0
 
 
@@ -127,12 +133,11 @@ async def test_rich_writer_receives_processor_metadata():
     """Metadata added by document processors is visible to the rich writer."""
     writer = _RichWriter()
     pipe = OCRPipeline(
-        _Aligner(),
-        _OCR(),
-        writer,
+        pdf_handler=writer,
+        grounded_backend=_GroundedStub([([0.1, 0.2, 0.3, 0.4], "hello")]),
         document_processors=[QualityAnalysisProcessor()],
     )
-    await pipe.run("in.pdf", "out.pdf", refine=False)
+    await pipe.run("in.pdf", "out.pdf")
 
     assert writer.received is not None
     page = writer.received.pages[0]
@@ -154,8 +159,12 @@ async def test_legacy_callable_writer_still_works():
         def embed_structured_text(self, input_path, output_path, pages_data, dpi=200):
             raise AssertionError("should use injected writer, not handler")
 
-    pipe = OCRPipeline(_Aligner(), _OCR(), _PDF(), output_writer=legacy_writer)
-    pages_text = await pipe.run("in.pdf", "out.pdf", refine=False)
+    pipe = OCRPipeline(
+        pdf_handler=_PDF(),
+        grounded_backend=_GroundedStub([([0.1, 0.2, 0.3, 0.4], "hello")]),
+        output_writer=legacy_writer,
+    )
+    pages_text = await pipe.run("in.pdf", "out.pdf")
 
     assert pages_text == {0: ["hello"]}
     assert captured["pages_data"][0][0][1] == "hello"
@@ -175,59 +184,23 @@ _ALL_PROCESSORS = [
 ]
 
 
-class _MultiBoxAligner:
-    """Aligner returning boxes that form a heading, a paragraph, and a
-    2×3 cell grid so all six processors have material to work with."""
-
-    BOXES = [
-        [0.1, 0.05, 0.6, 0.1],  # heading
-        [0.1, 0.15, 0.8, 0.2],  # paragraph
-        [0.1, 0.25, 0.2, 0.29],  # table cell: Item
-        [0.25, 0.25, 0.35, 0.29],  # table cell: Qty
-        [0.4, 0.25, 0.55, 0.29],  # table cell: Price
-        [0.1, 0.31, 0.2, 0.35],  # table cell: Widget
-        [0.25, 0.31, 0.35, 0.35],  # table cell: 3
-        [0.4, 0.31, 0.55, 0.35],  # table cell: 30.00
-    ]
-
-    def get_detected_boxes_batch(self, images):
-        return [list(self.BOXES) for _ in images]
-
-    def align_text(self, structured, lines):
-        texts = [
-            "Quarterly Report",
-            "Revenue increased 12% year over year.",
-            "Item",
-            "Qty",
-            "Price",
-            "Widget",
-            "3",
-            "30.00",
-        ]
-        return [(bbox, texts[i]) for i, (bbox, _) in enumerate(structured)]
-
-
-class _MultiLineOCR:
-    async def perform_ocr(self, image_base64, **kwargs):
-        return [
-            "Quarterly Report",
-            "Revenue increased 12% year over year.",
-            "Item Qty Price",
-            "Widget 3 30.00",
-        ]
-
-    async def perform_ocr_on_crop(self, image_base64, **kwargs):
-        return "crop text"
-
-
 async def test_all_processor_metadata_survives_on_last_document_result():
+    items = [
+        ([0.1, 0.05, 0.6, 0.1], "Quarterly Report"),
+        ([0.1, 0.15, 0.8, 0.2], "Revenue increased 12% year over year."),
+        ([0.1, 0.25, 0.2, 0.29], "Item"),
+        ([0.25, 0.25, 0.35, 0.29], "Qty"),
+        ([0.4, 0.25, 0.55, 0.29], "Price"),
+        ([0.1, 0.31, 0.2, 0.35], "Widget"),
+        ([0.25, 0.31, 0.35, 0.35], "3"),
+        ([0.4, 0.31, 0.55, 0.35], "30.00"),
+    ]
     pipe = OCRPipeline(
-        _MultiBoxAligner(),
-        _MultiLineOCR(),
-        _RichWriter(),
+        pdf_handler=_RichWriter(),
+        grounded_backend=_GroundedStub(items),
         document_processors=_ALL_PROCESSORS,  # type: ignore[arg-type]
     )
-    await pipe.run("in.pdf", "out.pdf", refine=False)
+    await pipe.run("in.pdf", "out.pdf")
 
     result = pipe.last_document_result
     assert result is not None

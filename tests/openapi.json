@@ -3386,6 +3386,36 @@
         ]
       }
     },
+    "/api/ocr/profiles": {
+      "get": {
+        "description": "Return the catalog of supported grounded VLM OCR profiles.",
+        "operationId": "list_grounded_profiles_api_ocr_profiles_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response List Grounded Profiles Api Ocr Profiles Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Grounded Profiles",
+        "tags": [
+          "ocr"
+        ]
+      }
+    },
     "/api/process": {
       "post": {
         "operationId": "process_sync_api_process_post",

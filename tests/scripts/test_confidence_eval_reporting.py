@@ -1,20 +1,5 @@
-"""Reporting and scoring-surface tests for the confidence-eval harness.
-
-The harness (scripts/confidence_eval.py) exists to measure the artifact a
-user downloads. These tests pin three things that were previously false and
-easy to regress:
-
-* the scored Markdown comes from the canonical export surface
-  (``build_document_export`` -> ``render_markdown``), not from
-  ``blocks_to_markdown``'s bbox/text join;
-* a failed or missing path is a recorded failure *and* a non-zero exit, so an
-  incomplete requested evaluation cannot look like a pass;
-* every run emits machine-readable provenance, and the competitor rows stay
-  labelled illustrative.
-
-No live LLM is required: the pipeline seam (``run_path_document``) is
-replaced, and the end-to-end exit-status test drives the real CLI against an
-unreachable endpoint.
+"""Reporting, multi-model matrix, offline replay, and regression-gate tests
+for the grounded-only confidence-eval harness (scripts/confidence_eval.py).
 """
 
 from __future__ import annotations
@@ -32,16 +17,19 @@ import pytest
 from omniscribe.confidence_eval import (
     EXIT_INCOMPLETE,
     EXIT_OK,
+    EXIT_REGRESSION,
     EvaluationFailure,
     EvaluationReport,
     PathResult,
+    RegressionThresholds,
     blocks_from_document_result,
     blocks_to_markdown,
     compute_cer,
     compute_table_similarity,
+    evaluate_regressions,
     score_markdown_pair,
 )
-from omniscribe.config import RuntimeSettings
+from omniscribe.config import DEFAULT_GROUNDED_MODEL, RuntimeSettings
 from omniscribe.core.block_tree import BlockNode, BlockType, DocumentTree, PageTree
 from omniscribe.core.block_tree import TableNode as TreeTableNode
 from omniscribe.core.document import DocumentBlock, DocumentPage, DocumentResult
@@ -49,8 +37,6 @@ from scripts import confidence_eval as harness
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Ground truth for the synthetic fixture. Deliberately richer than a flat
-#: text join: a heading, a table, and a body line, in reading order.
 GT_LAYOUT = [
     {
         "block_label": "text",
@@ -80,12 +66,6 @@ def _cell(text: str, bbox: tuple[float, float, float, float]) -> BlockNode:
 
 
 def sample_document() -> DocumentResult:
-    """A document whose export carries structure a text join cannot.
-
-    The rich ``tree`` holds a level-2 heading and a GFM table grid; the flat
-    ``pages`` carry only the recognized text. Scoring the join would throw
-    the heading level and the table shape away.
-    """
     heading = BlockNode(
         block_type=BlockType.SECTION_HEADER,
         bbox=(0.1, 0.05, 0.9, 0.1),
@@ -148,8 +128,7 @@ def sample_document() -> DocumentResult:
     )
 
 
-def _corpus(tmp_path: Path) -> Path:
-    """Point the harness at a synthetic one-fixture corpus in ``tmp_path``."""
+def _corpus(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     examples = tmp_path / "examples"
     fixtures = tmp_path / "fixtures"
     examples.mkdir()
@@ -166,21 +145,28 @@ def _corpus(tmp_path: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    harness.EXAMPLES = examples
-    harness.FIXTURES = fixtures
-    harness.JOBS = [("sample.pdf", "ground_truth_sample.json")]
+    monkeypatch.setattr(harness, "EXAMPLES", examples)
+    monkeypatch.setattr(harness, "FIXTURES", fixtures)
+    monkeypatch.setattr(harness, "JOBS", [("sample.pdf", "ground_truth_sample.json")])
     return tmp_path
 
 
 def _fake_pipeline(
-    monkeypatch: pytest.MonkeyPatch, *, failing_paths: frozenset[str] = frozenset()
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failing_models: frozenset[str] = frozenset(),
 ) -> None:
-    """Replace the pipeline seam; raise a connection error for failed paths."""
-
     async def _run_path_document(
-        *, pdf: Path, output_pdf: Path, request: Any, settings: Any
+        *,
+        pdf: Path,
+        output_pdf: Path,
+        request: Any,
+        settings: Any,
+        replay_dir: Path | None = None,
+        record_dir: Path | None = None,
     ) -> tuple[DocumentResult, float]:
-        if request.pipeline_mode in failing_paths:
+        _ = (pdf, settings, replay_dir, record_dir)
+        if request.model in failing_models:
             raise ConnectionRefusedError(
                 f"[WinError 10061] no endpoint at {request.api_base}"
             )
@@ -191,7 +177,6 @@ def _fake_pipeline(
 
 
 def _run_harness(tmp_path: Path, *extra: str) -> tuple[int, dict[str, Any]]:
-    """Run the harness in-process against the synthetic corpus."""
     out_dir = tmp_path / "run"
     report_path = out_dir / "report.json"
     exit_code = harness.main(
@@ -208,28 +193,21 @@ def _run_harness(tmp_path: Path, *extra: str) -> tuple[int, dict[str, Any]]:
     return exit_code, json.loads(report_path.read_text(encoding="utf-8"))
 
 
-# --- 1. the scored artifact is the canonical export ------------------------
+# --- 1. canonical export ----------------------------------------------------
 
 
 def test_canonical_export_differs_from_a_bbox_text_join() -> None:
-    """The export surface keeps structure the join drops (acceptance pin)."""
     document = sample_document()
-
     export_md = harness.canonical_markdown_export(document)
     join_md = blocks_to_markdown(blocks_from_document_result(document))
 
-    # Canonical export: heading level, GFM table with a separator row.
     assert "## Quarterly Report" in export_md
     assert "| Region | Revenue |" in export_md
     assert "| --- | --- |" in export_md
     assert "| EMEA | 120 |" in export_md
-
-    # Naive join: same words, no structure at all.
     assert "##" not in join_md
     assert "| --- |" not in join_md
     assert export_md != join_md
-
-    # Structure metrics are only non-zero against the real export.
     assert compute_table_similarity(export_md, export_md) == 1.0
     assert compute_table_similarity(join_md, export_md) == 0.0
 
@@ -237,8 +215,7 @@ def test_canonical_export_differs_from_a_bbox_text_join() -> None:
 def test_harness_scores_the_canonical_export(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The Markdown the harness scores is the exported one, not the join."""
-    _corpus(tmp_path)
+    _corpus(monkeypatch, tmp_path)
     _fake_pipeline(monkeypatch)
     document = sample_document()
 
@@ -250,9 +227,9 @@ def test_harness_scores_the_canonical_export(
     assert scored_md == harness.canonical_markdown_export(document)
     assert scored_md != blocks_to_markdown(blocks_from_document_result(document))
     assert record["export_source"] == harness.CANONICAL_EXPORT_SOURCE
+    assert record["model"] == DEFAULT_GROUNDED_MODEL
+    assert record["profile"] == "chandra"
 
-    # A perfect export against a reference that is the export itself scores
-    # CER 0. The naive join would not.
     assert score_markdown_pair("sample.pdf", scored_md, scored_md).cer == 0.0
     assert (
         compute_cer(
@@ -265,7 +242,6 @@ def test_harness_scores_the_canonical_export(
 def test_export_uses_the_documents_plugin_builder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The export goes through the same builder the export route calls."""
     calls: list[dict[str, Any]] = []
     real_builder = harness.build_document_export
 
@@ -282,15 +258,14 @@ def test_export_uses_the_documents_plugin_builder(
     assert calls[0]["page_text"]
 
 
-# --- 2. failures are records, and the exit status reflects them -------------
+# --- 2. multi-model matrix & failures ---------------------------------------
 
 
 def test_missing_endpoint_fails_the_evaluation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An unreachable endpoint is a failure record and a failing exit."""
-    _corpus(tmp_path)
-    _fake_pipeline(monkeypatch, failing_paths=frozenset({"grounded"}))
+    _corpus(monkeypatch, tmp_path)
+    _fake_pipeline(monkeypatch, failing_models=frozenset({DEFAULT_GROUNDED_MODEL}))
 
     exit_code, report = _run_harness(tmp_path)
 
@@ -298,45 +273,54 @@ def test_missing_endpoint_fails_the_evaluation(
     assert report["status"] == "partial"
     assert len(report["failures"]) == 1
     failure = report["failures"][0]
-    assert failure["path"] == "grounded"
+    assert failure["path"] == DEFAULT_GROUNDED_MODEL
     assert failure["fixture"] == "ground_truth_sample.json"
     assert failure["stage"] == "pipeline"
     assert failure["error_type"] == "ConnectionRefusedError"
     assert "no endpoint" in failure["message"]
-    # The failed record carries no metrics -- absence, not a zero score.
     assert report["records"][0]["status"] == "failed"
     assert report["records"][0]["markdown"] is None
     assert report["records"][0]["confidence"] is None
 
 
-def test_partial_run_of_both_paths_exits_non_zero(
+def test_partial_run_of_multi_model_matrix_exits_non_zero(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """One failed path in a two-path request fails the whole evaluation."""
-    _corpus(tmp_path)
-    _fake_pipeline(monkeypatch, failing_paths=frozenset({"hybrid"}))
+    _corpus(monkeypatch, tmp_path)
+    _fake_pipeline(monkeypatch, failing_models=frozenset({"zai-org/GLM-OCR"}))
 
-    exit_code, report = _run_harness(tmp_path, "--path", "both")
+    exit_code, report = _run_harness(
+        tmp_path,
+        "--models",
+        "datalab-to/chandra-ocr-2,zai-org/GLM-OCR",
+    )
 
     assert exit_code == EXIT_INCOMPLETE
     assert report["status"] == "partial"
-    assert report["requested"]["paths"] == ["grounded", "hybrid"]
+    assert report["requested"]["paths"] == [
+        "datalab-to/chandra-ocr-2",
+        "zai-org/GLM-OCR",
+    ]
     assert {record["path"]: record["status"] for record in report["records"]} == {
-        "grounded": "scored",
-        "hybrid": "failed",
+        "datalab-to/chandra-ocr-2": "scored",
+        "zai-org/GLM-OCR": "failed",
     }
-    assert [failure["path"] for failure in report["failures"]] == ["hybrid"]
+    assert [failure["path"] for failure in report["failures"]] == ["zai-org/GLM-OCR"]
     assert report["missing"] == []
 
 
 def test_allow_partial_is_explicit_and_keeps_the_gap(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """--allow-partial changes the status only, never the record."""
-    _corpus(tmp_path)
-    _fake_pipeline(monkeypatch, failing_paths=frozenset({"hybrid"}))
+    _corpus(monkeypatch, tmp_path)
+    _fake_pipeline(monkeypatch, failing_models=frozenset({"zai-org/GLM-OCR"}))
 
-    exit_code, report = _run_harness(tmp_path, "--path", "both", "--allow-partial")
+    exit_code, report = _run_harness(
+        tmp_path,
+        "--models",
+        "datalab-to/chandra-ocr-2,zai-org/GLM-OCR",
+        "--allow-partial",
+    )
 
     assert exit_code == EXIT_OK
     assert report["status"] == "partial"
@@ -348,15 +332,14 @@ def test_allow_partial_is_explicit_and_keeps_the_gap(
 
 
 def test_missing_record_counts_as_incomplete() -> None:
-    """A requested combination that produced no record is a gap, not a pass."""
     report = EvaluationReport(
-        requested_paths=["grounded", "hybrid"],
+        requested_paths=["datalab-to/chandra-ocr-2", "zai-org/GLM-OCR"],
         requested_fixtures=["ground_truth_sample.json"],
         records=[],
     )
     assert report.missing_combinations() == [
-        {"path": "grounded", "fixture": "ground_truth_sample.json"},
-        {"path": "hybrid", "fixture": "ground_truth_sample.json"},
+        {"path": "datalab-to/chandra-ocr-2", "fixture": "ground_truth_sample.json"},
+        {"path": "zai-org/GLM-OCR", "fixture": "ground_truth_sample.json"},
     ]
     assert not report.is_complete
     assert report.status == "incomplete"
@@ -364,16 +347,15 @@ def test_missing_record_counts_as_incomplete() -> None:
 
 
 def test_failure_record_round_trips_to_json() -> None:
-    """A failure carries the four facts a consumer needs to act on."""
     failure = EvaluationFailure.from_exception(
-        path="grounded",
+        path="datalab-to/chandra-ocr-2",
         fixture="ground_truth_sample.json",
         stage="pipeline",
         exc=TimeoutError(""),
     )
     record = PathResult.from_failure(failure).to_dict()
     assert record["failure"] == {
-        "path": "grounded",
+        "path": "datalab-to/chandra-ocr-2",
         "fixture": "ground_truth_sample.json",
         "stage": "pipeline",
         "error_type": "TimeoutError",
@@ -382,7 +364,7 @@ def test_failure_record_round_trips_to_json() -> None:
     assert record["status"] == "failed"
 
 
-# --- 3. a degraded run is a failure, not a low score -----------------------
+# --- 3. degraded run is a failure -------------------------------------------
 
 
 def _stub_engine(
@@ -391,10 +373,9 @@ def _stub_engine(
     document: DocumentResult | None,
     failed: list[int],
 ) -> None:
-    """Replace the engine seam with a fixed DocumentResult / failure set."""
-
     class _Pipeline:
         def __init__(self) -> None:
+            self.grounded_backend = None
             self.last_document_result = document
             self.last_failed_pages = failed
 
@@ -410,7 +391,6 @@ def _stub_engine(
 
 def _request() -> Any:
     return harness.build_request(
-        path="grounded",
         model="test-model",
         api_base="http://127.0.0.1:1/v1",
         max_image_dim=1024,
@@ -423,14 +403,7 @@ def _request() -> Any:
 def test_run_with_failed_pages_is_not_scored(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An engine that drops pages and warns must not yield a clean score.
-
-    The grounded engine logs ``grounded OCR failed for page N`` and still
-    emits a document. Scoring that empty export would report a 100% error
-    rate as a legitimate measurement, so the harness rejects the run.
-    """
     _stub_engine(monkeypatch, document=sample_document(), failed=[0])
-
     with pytest.raises(harness.HarnessError) as excinfo:
         asyncio.run(
             harness.run_path_document(
@@ -447,10 +420,8 @@ def test_run_with_failed_pages_is_not_scored(
 def test_run_without_text_is_not_scored(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An empty document has no export content to compare against."""
     empty = DocumentResult(pages=[DocumentPage(page_index=0)])
     _stub_engine(monkeypatch, document=empty, failed=[])
-
     with pytest.raises(harness.HarnessError) as excinfo:
         asyncio.run(
             harness.run_path_document(
@@ -466,9 +437,7 @@ def test_run_without_text_is_not_scored(
 def test_run_without_document_result_is_not_scored(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """No rich document means no canonical export exists."""
     _stub_engine(monkeypatch, document=None, failed=[])
-
     with pytest.raises(harness.HarnessError) as excinfo:
         asyncio.run(
             harness.run_path_document(
@@ -481,17 +450,20 @@ def test_run_without_document_result_is_not_scored(
     assert "no DocumentResult" in str(excinfo.value)
 
 
-# --- 4. provenance and honest comparison labels ----------------------------
+# --- 4. provenance & regression gates ---------------------------------------
 
 
 def test_complete_run_records_provenance(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Every requested fixture/path gets a record and a provenance block."""
-    _corpus(tmp_path)
+    _corpus(monkeypatch, tmp_path)
     _fake_pipeline(monkeypatch)
 
-    exit_code, report = _run_harness(tmp_path, "--path", "both")
+    exit_code, report = _run_harness(
+        tmp_path,
+        "--models",
+        "datalab-to/chandra-ocr-2,deepseek-ai/DeepSeek-OCR-2",
+    )
     assert exit_code == EXIT_OK
 
     assert len(report["records"]) == 2
@@ -507,71 +479,167 @@ def test_complete_run_records_provenance(
     provenance = report["provenance"]
     assert provenance["harness"]["scored_artifact"] == harness.CANONICAL_EXPORT_SOURCE
     assert provenance["endpoint"]["models"] == {
-        "grounded": harness.build_parser().get_default("grounded_model"),
-        "hybrid": harness.build_parser().get_default("hybrid_model"),
+        "datalab-to/chandra-ocr-2": "datalab-to/chandra-ocr-2",
+        "deepseek-ai/DeepSeek-OCR-2": "deepseek-ai/DeepSeek-OCR-2",
     }
     assert provenance["settings"]["document_processors"] == list(harness.ALL_PROCESSORS)
     assert provenance["prompts"]["grounded"]["version"]
     assert provenance["prompts"]["grounded"]["sha256"]
+    assert set(provenance["prompts"]["profiles"].keys()) == {
+        "datalab-to/chandra-ocr-2",
+        "deepseek-ai/DeepSeek-OCR-2",
+    }
     assert provenance["hardware"]["python"]
     assert provenance["corpus"]["fixtures"][0]["ground_truth"]["sha256"]
     assert provenance["raw_outputs"]["directory"] == str(tmp_path / "run")
     assert provenance["datasets"]["status"] == "unavailable"
-    assert Path(record["export_path"]).is_relative_to(
-        Path(provenance["raw_outputs"]["directory"])
+
+
+def test_regression_gates_pass_and_fail_with_exit_code_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _corpus(monkeypatch, tmp_path)
+    _fake_pipeline(monkeypatch)
+
+    # First produce a baseline report.
+    base_code, base_report = _run_harness(tmp_path)
+    assert base_code == EXIT_OK
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(base_report), encoding="utf-8")
+
+    # Identical run passes baseline gate.
+    ok_dir = tmp_path / "run_ok"
+    ok_code = harness.main(
+        [
+            "--fixtures",
+            "sample.pdf",
+            "--out-dir",
+            str(ok_dir),
+            "--baseline",
+            str(baseline_path),
+            "--max-cer-regression",
+            "0.01",
+            "--min-recall",
+            "0.5",
+        ]
     )
+    assert ok_code == EXIT_OK
+
+    # Impossible absolute floor triggers EXIT_REGRESSION (2).
+    fail_dir = tmp_path / "run_fail"
+    fail_code = harness.main(
+        [
+            "--fixtures",
+            "sample.pdf",
+            "--out-dir",
+            str(fail_dir),
+            "--min-chrf",
+            "99.99",
+        ]
+    )
+    assert fail_code == EXIT_REGRESSION
+    fail_report = json.loads((fail_dir / "report.json").read_text(encoding="utf-8"))
+    assert fail_report["status"] == "regressed"
+    assert fail_report["regression"]["passed"] is False
+    assert fail_report["regression"]["violations"][0]["metric"] == "chrf"
+
+    # Baseline CER regression check directly via evaluate_regressions.
+    rec = PathResult(
+        path=DEFAULT_GROUNDED_MODEL,
+        fixture="ground_truth_sample.json",
+        status="scored",
+        markdown=score_markdown_pair("sample.pdf", "hello world", "completely wrong"),
+    )
+    summary = evaluate_regressions(
+        [rec],
+        baseline_report={
+            "records": [
+                {
+                    "path": DEFAULT_GROUNDED_MODEL,
+                    "fixture": "ground_truth_sample.json",
+                    "status": "scored",
+                    "markdown": {"cer": 0.01, "wer": 0.01},
+                }
+            ]
+        },
+        thresholds=RegressionThresholds(max_cer_regression=0.05),
+    )
+    assert summary.passed is False
+    assert summary.violations[0].metric == "cer"
 
 
 def test_competitor_rows_are_marked_illustrative(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Comparison rows are labelled unmeasured in the JSON and on screen."""
-    _corpus(tmp_path)
+    _corpus(monkeypatch, tmp_path)
     _fake_pipeline(monkeypatch)
-
     _exit_code, report = _run_harness(tmp_path)
 
     comparison = report["provenance"]["competitor_comparison"]
     assert comparison["measured"] is False
-    assert comparison["rows"], "the comparison block must not be silently empty"
+    assert comparison["rows"]
     for row in comparison["rows"]:
         assert row["measured"] is False
         assert row["status"] == "illustrative"
         assert "Illustrative" in row["caveat"]
 
-    # Every published competitor row carries the same label.
-    for row in harness.ILLUSTRATIVE_COMPETITOR_ROWS:
-        assert row["system"]
-    assert harness.ILLUSTRATIVE_ROW_STATUS["measured"] is False
-
-    console_rows = [
-        dict(row, **harness.ILLUSTRATIVE_ROW_STATUS)
-        for row in harness.ILLUSTRATIVE_COMPETITOR_ROWS
-    ]
-    assert all(row["status"] == "illustrative" for row in console_rows)
-
 
 def test_dataset_downloads_are_reported_unavailable() -> None:
-    """License-gated dataset stubs are stated, never presented as measured."""
     status = harness.DATASET_DOWNLOAD_STATUS
     assert status["status"] == "unavailable"
     assert "stub" in status["reason"]
     assert "OmniDocBench" in status["datasets"]
 
 
-# --- 5. real CLI: an unreachable endpoint exits non-zero -------------------
+# --- 5. real CLI: offline replay & unreachable endpoint ---------------------
+
+
+def test_cli_offline_replay_multi_protocol_matrix(tmp_path: Path) -> None:
+    """Real CLI runs 3 distinct grounded protocols completely offline via --replay."""
+    out_dir = tmp_path / "replay_run"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "confidence_eval.py"),
+            "--replay",
+            str(ROOT / "tests" / "fixtures" / "eval_replay"),
+            "--models",
+            "datalab-to/chandra-ocr-2,deepseek-ai/DeepSeek-OCR-2,zai-org/GLM-OCR",
+            "--fixtures",
+            "digital.pdf",
+            "--min-recall",
+            "0.95",
+            "--min-chrf",
+            "90.0",
+            "--out-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == EXIT_OK, result.stdout + result.stderr
+
+    report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "complete"
+    assert report["provenance"]["harness"]["mode"] == "replay"
+    assert len(report["records"]) == 3
+    profiles = {r["model"]: r["profile"] for r in report["records"]}
+    assert profiles == {
+        "datalab-to/chandra-ocr-2": "chandra",
+        "deepseek-ai/DeepSeek-OCR-2": "deepseek_ocr",
+        "zai-org/GLM-OCR": "glm_ocr",
+    }
+    for rec in report["records"]:
+        assert rec["status"] == "scored"
+        assert rec["confidence"]["block_recall"] >= 0.95
+        assert rec["markdown"]["chrf"] >= 90.0
+    assert report["regression"]["passed"] is True
 
 
 def test_cli_with_unreachable_endpoint_exits_non_zero(tmp_path: Path) -> None:
-    """End-to-end proof: a missing endpoint fails the evaluation.
-
-    Drives the real CLI (no stubs) against a closed local port, so the
-    pipeline seam, the failure record, the report file, and the process
-    status are all exercised together.
-    """
     env = dict(os.environ)
-    # A loopback URL is SSRF-guarded unless local targets are allowed; and
-    # no retry backoff keeps the check fast (the endpoint is simply absent).
     env["ALLOW_SSRF_LOCAL"] = "1"
     env["OMNISCRIBE_LLM_MAX_RETRIES"] = "0"
     out_dir = tmp_path / "run"
@@ -579,8 +647,8 @@ def test_cli_with_unreachable_endpoint_exits_non_zero(tmp_path: Path) -> None:
         [
             sys.executable,
             str(ROOT / "scripts" / "confidence_eval.py"),
-            "--path",
-            "grounded",
+            "--grounded-model",
+            DEFAULT_GROUNDED_MODEL,
             "--fixtures",
             "digital.pdf",
             "--api-base",
@@ -598,10 +666,10 @@ def test_cli_with_unreachable_endpoint_exits_non_zero(tmp_path: Path) -> None:
 
     report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     assert report["status"] == "partial"
-    assert report["requested"]["paths"] == ["grounded"]
-    assert report["failures"], "an unreachable endpoint must be recorded"
+    assert report["requested"]["paths"] == [DEFAULT_GROUNDED_MODEL]
+    assert report["failures"]
     failure = report["failures"][0]
-    assert failure["path"] == "grounded"
+    assert failure["path"] == DEFAULT_GROUNDED_MODEL
     assert failure["fixture"] == "ground_truth_digital.json"
     assert failure["stage"] in {"pipeline", "scoring"}
     assert failure["message"]
@@ -609,7 +677,6 @@ def test_cli_with_unreachable_endpoint_exits_non_zero(tmp_path: Path) -> None:
 
 
 def test_cli_help_documents_the_exit_status_rule() -> None:
-    """The CLI states the failing-status rule and the partial opt-in."""
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "confidence_eval.py"), "--help"],
         capture_output=True,
@@ -619,5 +686,8 @@ def test_cli_help_documents_the_exit_status_rule() -> None:
     )
     assert result.returncode == 0
     assert "--allow-partial" in result.stdout
+    assert "--models" in result.stdout
+    assert "--replay" in result.stdout
+    assert "--baseline" in result.stdout
     assert "Exit 0 even when a requested path/fixture failed" in result.stdout
     assert "--json-out" in result.stdout

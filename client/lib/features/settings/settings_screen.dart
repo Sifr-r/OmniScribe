@@ -34,7 +34,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   late TextEditingController _modelController;
   late TextEditingController _dpiController;
   late TextEditingController _concurrencyController;
-  late TextEditingController _denseThresholdController;
   late TextEditingController _maxImageDimController;
   late TextEditingController _slidingWindowController;
 
@@ -61,8 +60,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     _dpiController = TextEditingController(text: '${config?.dpi ?? 200}');
     _concurrencyController =
         TextEditingController(text: '${config?.concurrency ?? 4}');
-    _denseThresholdController =
-        TextEditingController(text: '${config?.denseThreshold ?? 10}');
     _maxImageDimController =
         TextEditingController(text: '${config?.maxImageDim ?? 2048}');
     _slidingWindowController =
@@ -78,7 +75,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     _modelController.dispose();
     _dpiController.dispose();
     _concurrencyController.dispose();
-    _denseThresholdController.dispose();
     _maxImageDimController.dispose();
     _slidingWindowController.dispose();
     super.dispose();
@@ -121,7 +117,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             : runtimeConfig.model,
         dpi: int.tryParse(_dpiController.text),
         concurrency: int.tryParse(_concurrencyController.text),
-        denseThreshold: int.tryParse(_denseThresholdController.text),
         maxImageDim: int.tryParse(_maxImageDimController.text),
       );
 
@@ -599,29 +594,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ],
               ),
               const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: AppInput(
-                      controller: _denseThresholdController,
-                      label: 'Dense Mode Threshold',
-                      placeholder: '10',
-                      helperText:
-                          'Minimum block count to activate dense chunking',
-                      monospace: true,
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: AppInput(
-                      controller: _maxImageDimController,
-                      label: 'Max Image Dimension (px)',
-                      placeholder: '2048',
-                      helperText: 'Caps page canvas size before vision model',
-                      monospace: true,
-                    ),
-                  ),
-                ],
+              AppInput(
+                controller: _maxImageDimController,
+                label: 'Max Image Dimension (px)',
+                placeholder: '2048',
+                helperText: 'Caps page canvas size before vision model',
+                monospace: true,
               ),
               const SizedBox(height: 16),
               AppToggle(
@@ -631,21 +609,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 value: settings.useAsync,
                 onChanged: (val) =>
                     ref.read(settingsStateProvider.notifier).setUseAsync(val),
-              ),
-              const SizedBox(height: 12),
-              AppToggle(
-                label: 'Dual Engine Cross-Validation',
-                subtitle: 'Compare secondary OCR outputs for higher precision.',
-                value: config?.dualEngine ?? false,
-                onChanged: (_) {},
-              ),
-              const SizedBox(height: 12),
-              AppToggle(
-                label: 'Self-Correction & Spelling Repair',
-                subtitle:
-                    'Run automated lexical sanity checks on detected blocks.',
-                value: config?.selfCorrection ?? false,
-                onChanged: (_) {},
               ),
             ],
           ),

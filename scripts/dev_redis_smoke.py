@@ -79,6 +79,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+from urllib.parse import urlsplit
 
 import redis.asyncio as redis_async
 
@@ -115,6 +116,11 @@ def _object(raw: bytes) -> dict[str, Any]:
     return value
 
 
+def _is_loopback_base(base: str) -> bool:
+    host = (urlsplit(base).hostname or "").strip().lower()
+    return host in {"localhost", "::1"} or host.startswith("127.")
+
+
 def _request_json(
     base: str,
     path: str,
@@ -133,7 +139,11 @@ def _request_json(
         data=json.dumps(payload).encode() if payload is not None else None,
     )
     try:
-        opener = urllib.request.build_opener(_NoRedirect())
+        handlers: list[urllib.request.BaseHandler] = []
+        if _is_loopback_base(base):
+            handlers.append(urllib.request.ProxyHandler({}))
+        handlers.append(_NoRedirect())
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(request, timeout=5) as response:
             return _object(response.read())
     except urllib.error.HTTPError as exc:

@@ -156,7 +156,8 @@ class OcrRepositoryImpl implements OcrRepository {
       'api_base': s.apiBase,
       if (s.apiKey.isNotEmpty) 'api_key': s.apiKey,
       'pipeline_mode': s.pipelineMode.value,
-      'dense_mode': s.denseMode.value,
+      if (s.groundedProfile != null && s.groundedProfile!.isNotEmpty)
+        'grounded_profile': s.groundedProfile,
       'spellcheck': s.spellcheck.value,
       'preprocess_pages': s.preprocessPages.toString(),
       'orientation_detection': s.orientationDetection.toString(),

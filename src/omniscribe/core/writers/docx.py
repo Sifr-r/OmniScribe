@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from docx import Document
 from docx.shared import Inches, Pt
 
+from omniscribe.core.writers._guard import sanitize_xml_text
 from omniscribe.core.writers.exporter_base import BaseDocumentExporter
 
 if TYPE_CHECKING:
@@ -83,7 +84,7 @@ def convert_markdown_to_docx(markdown_text: str) -> io.BytesIO:
         stream.seek(0)
         return stream
 
-    lines = markdown_text.split("\n")
+    lines = sanitize_xml_text(markdown_text).split("\n")
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -99,6 +100,8 @@ def convert_markdown_to_docx(markdown_text: str) -> io.BytesIO:
         ):
             _render_page_header(doc, stripped)
             i += 1
+        elif stripped.startswith("```") or stripped.startswith("~~~"):
+            i = _render_fenced_code_block(doc, lines, i)
         elif _render_heading(doc, stripped) or _render_list_item(doc, stripped):
             i += 1
         elif stripped.startswith("|") and stripped.endswith("|"):
@@ -125,23 +128,56 @@ def _render_page_header(doc: DocumentType, stripped: str) -> None:
     h.paragraph_format.space_after = Pt(6)
 
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_ESCAPED_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")
+
+
+def _render_fenced_code_block(
+    doc: DocumentType, lines: list[str], start_idx: int
+) -> int:
+    opening = lines[start_idx].strip()
+    fence_char = opening[0]
+    fence_len = len(opening) - len(opening.lstrip(fence_char))
+    idx = start_idx + 1
+    code_lines: list[str] = []
+    while idx < len(lines):
+        candidate = lines[idx].strip()
+        if (
+            candidate.startswith(fence_char * fence_len)
+            and candidate.strip(fence_char) == ""
+        ):
+            idx += 1
+            break
+        code_lines.append(lines[idx])
+        idx += 1
+    p = doc.add_paragraph()
+    p.paragraph_format.space_after = Pt(6)
+    run = p.add_run(sanitize_xml_text("\n".join(code_lines)))
+    run.font.name = "Courier New"
+    run.font.size = Pt(10)
+    return idx
+
+
 def _render_heading(doc: DocumentType, stripped: str) -> bool:
-    if stripped.startswith("# "):
-        h = doc.add_heading(stripped[2:], level=1)
+    match = _HEADING_RE.match(stripped)
+    if not match:
+        return False
+    level = len(match.group(1))
+    heading_text = sanitize_xml_text(match.group(2))
+    h = doc.add_heading(heading_text, level=level)
+    if level == 1:
         h.paragraph_format.space_before = Pt(18)
         h.paragraph_format.space_after = Pt(6)
-        return True
-    if stripped.startswith("## "):
-        h = doc.add_heading(stripped[3:], level=2)
+    elif level == 2:
         h.paragraph_format.space_before = Pt(12)
         h.paragraph_format.space_after = Pt(6)
-        return True
-    if stripped.startswith("### "):
-        h = doc.add_heading(stripped[4:], level=3)
+    elif level == 3:
         h.paragraph_format.space_before = Pt(8)
         h.paragraph_format.space_after = Pt(4)
-        return True
-    return False
+    else:
+        h.paragraph_format.space_before = Pt(6)
+        h.paragraph_format.space_after = Pt(3)
+    return True
 
 
 def _render_list_item(doc: DocumentType, stripped: str) -> bool:
@@ -172,11 +208,17 @@ def _render_markdown_table(doc: DocumentType, lines: list[str], start_idx: int) 
         table_lines.append(lines[idx].strip())
         idx += 1
     if len(table_lines) >= 2 and re.match(r"^\|[\s\-:|]+\|$", table_lines[1]):
-        raw_headers = [c.strip() for c in table_lines[0][1:-1].split("|")]
+        raw_headers = [
+            sanitize_xml_text(c.strip().replace(r"\|", "|"))
+            for c in _ESCAPED_PIPE_SPLIT_RE.split(table_lines[0][1:-1])
+        ]
         headers = raw_headers if raw_headers else [""]
         data_rows: list[list[str]] = []
         for row_line in table_lines[2:]:
-            cells = [c.strip() for c in row_line[1:-1].split("|")]
+            cells = [
+                sanitize_xml_text(c.strip().replace(r"\|", "|"))
+                for c in _ESCAPED_PIPE_SPLIT_RE.split(row_line[1:-1])
+            ]
             data_rows.append(cells)
         table = doc.add_table(rows=len(data_rows) + 1, cols=len(headers))
         table.style = "Table Grid"
@@ -203,7 +245,7 @@ def _add_inline_formatting(paragraph: Paragraph, text: str) -> None:
     """Helper to parse markdown bold/italic/code inline constructs and add runs to paragraph."""
     # Split text into formatted chunks and normal text
     pattern = re.compile(r"(\*\*\*.*?\*\*\*|\*\*.*?\*\*|\*.*?\*|`.*?`)")
-    parts = pattern.split(text)
+    parts = pattern.split(sanitize_xml_text(text))
 
     for part in parts:
         if not part:

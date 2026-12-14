@@ -183,7 +183,8 @@ void main() {
       const s = ProcessSettings();
       expect(s.dpi, 192);
       expect(s.concurrency, 3);
-      expect(s.pipelineMode, PipelineMode.hybrid);
+      expect(s.pipelineMode, PipelineMode.grounded);
+      expect(s.model, 'datalab-to/chandra-ocr-2');
       expect(s.qualityRepairEnabled, isTrue);
       expect(s.qualityTarget, isNull);
       expect(s.maxRetries, 2);

@@ -1,19 +1,14 @@
-"""Embedded-text-layer recall source for the hybrid pipeline.
+"""Embedded-text-layer verification and recall helpers for digital PDFs.
 
-Second box source alongside the pixel-statistics whitespace booster
-(``core/recall/whitespace.py``): digital PDFs already carry exact glyph
-positions, so text lines Surya missed can be recovered from
-``page.get_text("words")`` with no image analysis at all. Scanned pages
-have no text layer and contribute nothing, making the pass a strict no-op
-there. ``HybridEngine._detect_layout`` merges the recovered line boxes
-into the detected boxes before dense selection, OCR, and DP alignment —
-boxes only, so recovered lines flow through the same OCR / alignment /
-trust stack as detected ones.
+Digital PDFs already carry exact glyph positions and extracted page text via
+PyMuPDF. :class:`GroundedEngine` uses :meth:`PdfTextLayerRecall.page_text`
+together with :func:`token_agreement` during quality repair to flag fluent VLM
+hallucinations on digital pages; scanned pages and image inputs have no text
+layer and degrade cleanly to a strict no-op.
 
-Known limitation: candidate granularity is the PDF's own extraction
-lines, so PDFs with poor positional fidelity in their text layer
-(hand-built overlays, some converters) inherit that inaccuracy; the
-per-page fail-open guard limits the blast radius.
+Known limitation: extraction granularity is the PDF's own text layer, so PDFs
+with poor positional fidelity in their embedded text layer inherit that
+inaccuracy; the per-page fail-open guard limits the blast radius.
 """
 
 from __future__ import annotations
@@ -42,22 +37,18 @@ _ENV_TEXT_LAYER_RECALL = "OMNISCRIBE_TEXT_LAYER_RECALL"
 # skipped wholesale rather than contributing a stray word or two.
 _MIN_WORDS_ON_PAGE = 3
 
-# Dedup against the already-merged boxes (Surya + any whitespace-recall
-# extras applied earlier in the same chunk). Text-layer boxes hug the
-# glyphs tightly while Surya boxes carry padding, so the containment bar
-# is slightly looser than the booster's: a candidate mostly inside an
-# existing box is the same line, not a miss.
+# Dedup against already-known boxes on the page. Text-layer boxes hug the
+# glyphs tightly while VLM/detector boxes carry padding, so the containment bar
+# is tuned conservatively: a candidate mostly inside an existing box is the
+# same line, not a miss.
 _MAX_CONTAINMENT = 0.6
 _MAX_IOU = 0.3
-# Straddle guard (mirrors the whitespace booster): a candidate overlapping >= 2
-# existing boxes this much (as a fraction of its own area) spans a gutter
-# or stacked lines and is rejected rather than merged — a wide box would
-# feed garbled multi-region text to per-box OCR.
+# Straddle guard: a candidate overlapping >= 2 existing boxes this much (as a
+# fraction of its own area) spans a gutter or stacked lines and is rejected.
 _STRADDLE_MIN_OVERLAP = STRADDLE_MIN_OVERLAP
 
-# Junk-blast-radius bound, mirroring the booster: at most this many
-# text-layer boxes per page, kept in extraction (reading) order. Bounds
-# n_boxes inflation toward dense_threshold on pathological text layers.
+# Junk-blast-radius bound: at most this many text-layer boxes per page, kept in
+# extraction (reading) order.
 _MAX_TEXT_LAYER_BOXES_PER_PAGE = MAX_RECALL_BOXES_PER_PAGE
 
 #: Blocks whose OCR tokens agree with the PDF text layer below this share
@@ -73,26 +64,24 @@ class TextLayerRecallOptions(BaseRecallOptions):
 
 
 class PdfTextLayerRecall:
-    """Recovers text-line boxes Surya missed via the PDF's embedded text layer.
+    """Provides embedded PDF text-layer extraction and candidate line boxes.
 
     Lifecycle: ``open`` is called once per run (it is a strict no-op for
-    non-PDF inputs), ``supplement`` per page during detection, ``close``
-    at the end of the run. Every failure path degrades to "no extra
-    boxes" and never fails the job.
+    non-PDF inputs), ``page_text`` / ``supplement`` per page, and ``close``
+    at the end of the run. Every failure path degrades cleanly and never fails
+    the job.
     """
 
     def __init__(self, options: TextLayerRecallOptions | None = None) -> None:
         self.options = options or TextLayerRecallOptions()
         self._doc: fitz.Document | None = None
-        # Run-level observability counter (mirrors the booster's T2
-        # counter): extraction lines seen minus boxes finally returned,
-        # so ``HybridEngine`` can report dedup/cap activity at INFO.
-        # Cumulative across ``supplement`` calls; the engine reads deltas.
+        # Run-level observability counter: extraction lines seen minus boxes
+        # finally returned, cumulative across ``supplement`` calls.
         self.candidates_dropped = 0
 
     @property
     def enabled(self) -> bool:
-        """Kill-switch state — ``HybridEngine`` skips the pass when off."""
+        """Kill-switch state — engines skip the pass when off."""
         return self.options.enabled
 
     def open(self, input_path: str) -> bool:

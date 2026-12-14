@@ -1,42 +1,20 @@
 /// Process settings, config update, and related domain enums matching OmniScribe API schemas.
 library;
 
-/// Pipeline processing strategy.
+/// Pipeline processing strategy (grounded-only since Surya/hybrid retirement).
 enum PipelineMode {
-  hybrid('hybrid', 'Hybrid (OCR + VLM)'),
-  grounded('grounded', 'Grounded BBox');
+  grounded('grounded', 'Grounded VLM');
 
   const PipelineMode(this.value, [this.label = '']);
   final String value;
   final String label;
 
   static PipelineMode fromString(String? value) {
-    if (value == null) return PipelineMode.hybrid;
+    if (value == null) return PipelineMode.grounded;
     for (final mode in PipelineMode.values) {
       if (mode.value == value) return mode;
     }
-    return PipelineMode.hybrid;
-  }
-}
-
-/// Dense OCR mode toggle.
-enum DenseMode {
-  auto('auto', 'Auto'),
-  on('on', 'On'),
-  off('off', 'Off'),
-  always('always', 'Always'),
-  never('never', 'Never');
-
-  const DenseMode(this.value, [this.label = '']);
-  final String value;
-  final String label;
-
-  static DenseMode fromString(String? value) {
-    if (value == null) return DenseMode.auto;
-    for (final mode in DenseMode.values) {
-      if (mode.value == value) return mode;
-    }
-    return DenseMode.auto;
+    return PipelineMode.grounded;
   }
 }
 
@@ -141,23 +119,18 @@ class DocumentProcessorInfo {
   ];
 }
 
-/// Full runtime settings for OCR processing requests.
+/// Full runtime settings for grounded OCR processing requests.
 class ProcessSettings {
   const ProcessSettings({
     this.apiBase = 'http://localhost:1234/v1',
     this.apiKey = '',
-    this.model = 'allenai/olmocr-2-7b',
-    this.pipelineMode = PipelineMode.hybrid,
+    this.model = 'datalab-to/chandra-ocr-2',
+    this.pipelineMode = PipelineMode.grounded,
+    this.groundedProfile,
     this.dpi = 192,
     this.concurrency = 3,
-    this.denseMode = DenseMode.auto,
-    this.denseThreshold = 150,
     this.pages,
-    this.refine = true,
     this.maxImageDim = 1024,
-    this.selfCorrection = false,
-    this.binarize = false,
-    this.dualEngine = false,
     this.spellcheck = SpellcheckMode.none,
     this.crossPage = false,
     this.preprocessPages = false,
@@ -166,7 +139,6 @@ class ProcessSettings {
     this.denoise = false,
     this.normalizeContrast = false,
     this.cropCleanup = false,
-    this.qualityRouting = false,
     this.handwritingHint,
     this.confidenceThreshold,
     this.documentProcessors = const [],
@@ -175,7 +147,6 @@ class ProcessSettings {
     this.qualityTarget,
     this.qualityMaxRetries,
     this.useAsync = false,
-    this.whitespaceRecall = true,
     this.textLayerRecall = true,
   });
 
@@ -183,16 +154,11 @@ class ProcessSettings {
   final String apiKey;
   final String model;
   final PipelineMode pipelineMode;
+  final String? groundedProfile;
   final int dpi;
   final int concurrency;
-  final DenseMode denseMode;
-  final int denseThreshold;
   final String? pages;
-  final bool refine;
   final int maxImageDim;
-  final bool selfCorrection;
-  final bool binarize;
-  final bool dualEngine;
   final SpellcheckMode spellcheck;
   final bool crossPage;
   final bool preprocessPages;
@@ -201,7 +167,6 @@ class ProcessSettings {
   final bool denoise;
   final bool normalizeContrast;
   final bool cropCleanup;
-  final bool qualityRouting;
   final bool? handwritingHint;
   final double? confidenceThreshold;
   final List<DocumentProcessorName> documentProcessors;
@@ -210,7 +175,6 @@ class ProcessSettings {
   final double? qualityTarget;
   final int? qualityMaxRetries;
   final bool useAsync;
-  final bool whitespaceRecall;
   final bool textLayerRecall;
 
   bool get qualityRepairEnabled => qualityLoopEnabled ?? true;
@@ -219,22 +183,16 @@ class ProcessSettings {
   factory ProcessSettings.defaultSettings({
     String apiBase = 'http://localhost:1234/v1',
     String apiKey = '',
-    String model = 'allenai/olmocr-2-7b',
+    String model = 'datalab-to/chandra-ocr-2',
   }) {
     return ProcessSettings(
       apiBase: apiBase,
       apiKey: apiKey,
       model: model,
-      pipelineMode: PipelineMode.hybrid,
+      pipelineMode: PipelineMode.grounded,
       dpi: 192,
       concurrency: 3,
-      denseMode: DenseMode.auto,
-      denseThreshold: 150,
-      refine: true,
       maxImageDim: 1024,
-      selfCorrection: false,
-      binarize: false,
-      dualEngine: false,
       spellcheck: SpellcheckMode.none,
       crossPage: false,
       preprocessPages: false,
@@ -243,13 +201,11 @@ class ProcessSettings {
       denoise: false,
       normalizeContrast: false,
       cropCleanup: false,
-      qualityRouting: false,
       documentProcessors: const [],
       qualityLoopEnabled: true,
       qualityTarget: 0.85,
       qualityMaxRetries: 2,
       useAsync: false,
-      whitespaceRecall: true,
       textLayerRecall: true,
     );
   }
@@ -259,16 +215,12 @@ class ProcessSettings {
     String? apiKey,
     String? model,
     PipelineMode? pipelineMode,
+    String? groundedProfile,
+    bool clearGroundedProfile = false,
     int? dpi,
     int? concurrency,
-    DenseMode? denseMode,
-    int? denseThreshold,
     String? pages,
-    bool? refine,
     int? maxImageDim,
-    bool? selfCorrection,
-    bool? binarize,
-    bool? dualEngine,
     SpellcheckMode? spellcheck,
     bool? crossPage,
     bool? preprocessPages,
@@ -277,7 +229,6 @@ class ProcessSettings {
     bool? denoise,
     bool? normalizeContrast,
     bool? cropCleanup,
-    bool? qualityRouting,
     bool? handwritingHint,
     double? confidenceThreshold,
     List<DocumentProcessorName>? documentProcessors,
@@ -288,7 +239,6 @@ class ProcessSettings {
     int? qualityMaxRetries,
     int? maxRetries,
     bool? useAsync,
-    bool? whitespaceRecall,
     bool? textLayerRecall,
   }) {
     return ProcessSettings(
@@ -296,16 +246,13 @@ class ProcessSettings {
       apiKey: apiKey ?? this.apiKey,
       model: model ?? this.model,
       pipelineMode: pipelineMode ?? this.pipelineMode,
+      groundedProfile: clearGroundedProfile
+          ? null
+          : (groundedProfile ?? this.groundedProfile),
       dpi: dpi ?? this.dpi,
       concurrency: concurrency ?? this.concurrency,
-      denseMode: denseMode ?? this.denseMode,
-      denseThreshold: denseThreshold ?? this.denseThreshold,
       pages: pages ?? this.pages,
-      refine: refine ?? this.refine,
       maxImageDim: maxImageDim ?? this.maxImageDim,
-      selfCorrection: selfCorrection ?? this.selfCorrection,
-      binarize: binarize ?? this.binarize,
-      dualEngine: dualEngine ?? this.dualEngine,
       spellcheck: spellcheck ?? this.spellcheck,
       crossPage: crossPage ?? this.crossPage,
       preprocessPages: preprocessPages ?? this.preprocessPages,
@@ -314,7 +261,6 @@ class ProcessSettings {
       denoise: denoise ?? this.denoise,
       normalizeContrast: normalizeContrast ?? this.normalizeContrast,
       cropCleanup: cropCleanup ?? this.cropCleanup,
-      qualityRouting: qualityRouting ?? this.qualityRouting,
       handwritingHint: handwritingHint ?? this.handwritingHint,
       confidenceThreshold: confidenceThreshold ?? this.confidenceThreshold,
       documentProcessors: documentProcessors ?? this.documentProcessors,
@@ -325,7 +271,6 @@ class ProcessSettings {
       qualityMaxRetries:
           maxRetries ?? (qualityMaxRetries ?? this.qualityMaxRetries),
       useAsync: useAsync ?? this.useAsync,
-      whitespaceRecall: whitespaceRecall ?? this.whitespaceRecall,
       textLayerRecall: textLayerRecall ?? this.textLayerRecall,
     );
   }
@@ -343,18 +288,13 @@ class ProcessSettings {
     return ProcessSettings(
       apiBase: json['api_base']?.toString() ?? 'http://localhost:1234/v1',
       apiKey: json['api_key']?.toString() ?? '',
-      model: json['model']?.toString() ?? 'allenai/olmocr-2-7b',
+      model: json['model']?.toString() ?? 'datalab-to/chandra-ocr-2',
       pipelineMode: PipelineMode.fromString(json['pipeline_mode']?.toString()),
+      groundedProfile: json['grounded_profile']?.toString(),
       dpi: (json['dpi'] as num?)?.toInt() ?? 192,
       concurrency: (json['concurrency'] as num?)?.toInt() ?? 3,
-      denseMode: DenseMode.fromString(json['dense_mode']?.toString()),
-      denseThreshold: (json['dense_threshold'] as num?)?.toInt() ?? 150,
       pages: json['pages']?.toString(),
-      refine: json['refine'] as bool? ?? true,
       maxImageDim: (json['max_image_dim'] as num?)?.toInt() ?? 1024,
-      selfCorrection: json['self_correction'] as bool? ?? false,
-      binarize: json['binarize'] as bool? ?? false,
-      dualEngine: json['dual_engine'] as bool? ?? false,
       spellcheck: SpellcheckMode.fromString(json['spellcheck']?.toString()),
       crossPage: json['cross_page'] as bool? ?? false,
       preprocessPages: json['preprocess_pages'] as bool? ?? false,
@@ -363,7 +303,6 @@ class ProcessSettings {
       denoise: json['denoise'] as bool? ?? false,
       normalizeContrast: json['normalize_contrast'] as bool? ?? false,
       cropCleanup: json['crop_cleanup'] as bool? ?? false,
-      qualityRouting: json['quality_routing'] as bool? ?? false,
       handwritingHint: json['handwriting_hint'] as bool?,
       confidenceThreshold: (json['confidence_threshold'] as num?)?.toDouble(),
       documentProcessors: procs,
@@ -372,7 +311,6 @@ class ProcessSettings {
       qualityTarget: (json['quality_target'] as num?)?.toDouble(),
       qualityMaxRetries: (json['quality_max_retries'] as num?)?.toInt(),
       useAsync: json['use_async'] as bool? ?? false,
-      whitespaceRecall: json['whitespace_recall'] as bool? ?? true,
       textLayerRecall: json['text_layer_recall'] as bool? ?? true,
     );
   }
@@ -385,13 +323,7 @@ class ProcessSettings {
       'pipeline_mode': pipelineMode.value,
       'dpi': dpi,
       'concurrency': concurrency,
-      'dense_mode': denseMode.value,
-      'dense_threshold': denseThreshold,
-      'refine': refine,
       'max_image_dim': maxImageDim,
-      'self_correction': selfCorrection,
-      'binarize': binarize,
-      'dual_engine': dualEngine,
       'spellcheck': spellcheck.value,
       'cross_page': crossPage,
       'preprocess_pages': preprocessPages,
@@ -400,12 +332,13 @@ class ProcessSettings {
       'denoise': denoise,
       'normalize_contrast': normalizeContrast,
       'crop_cleanup': cropCleanup,
-      'quality_routing': qualityRouting,
       'document_processors': documentProcessors.map((p) => p.value).toList(),
       'use_async': useAsync,
-      'whitespace_recall': whitespaceRecall,
       'text_layer_recall': textLayerRecall,
     };
+    if (groundedProfile != null && groundedProfile!.isNotEmpty) {
+      map['grounded_profile'] = groundedProfile;
+    }
     if (pages != null) map['pages'] = pages;
     if (handwritingHint != null) map['handwriting_hint'] = handwritingHint;
     if (confidenceThreshold != null) {
